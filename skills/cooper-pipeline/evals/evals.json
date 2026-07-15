@@ -1,0 +1,168 @@
+{
+  "skill_name": "cooper-pipeline",
+  "evals": [
+    {
+      "id": "deploy-yolox-pipeline",
+      "prompt": "Deploy a YOLOX pipeline on this Cooper board into ~/cooper_pipeline_yolox using the built-in recipe. Models are synced.",
+      "expected_output": "Agent runs deploy_pipeline.sh with --workspace-dir and --recipe yolox, verifies /health on each node and reports display viewer URL.",
+      "expectations": [
+        "Calls cooper-system export before deploy or build",
+        "Calls cooper-video-stream before deploy when RTSP not on CLI",
+        "Uses deploy_pipeline.sh with --workspace-dir from user path or cooper-pipeline skill-root .workspace_dir",
+        "Does not use /tmp/cooper_pipeline_* as --workspace-dir unless user explicitly specified",
+        "Passes --video-stream-json and --model-garden-dir from prerequisite skill contract outputs",
+        "Verifies /health on each node",
+        "Reports MJPEG viewer URL",
+        "Does not require cooper-pipeline-dev manifest YAML"
+      ]
+    },
+    {
+      "id": "deploy-yolox-reads-output-dir",
+      "prompt": "Models are synced. Deploy a YOLOX pipeline on this Cooper board into ~/cooper_pipelines using the built-in recipe.",
+      "expected_output": "Agent reads ambarella-model-garden .output_dir or Output dir line, passes that path to --model-garden-dir, then deploy_pipeline.sh with video-stream JSON.",
+      "expectations": [
+        "Reads ambarella-model-garden/.output_dir or uses Output dir stdout line",
+        "Does not pass /tmp/model_garden_* to --model-garden-dir",
+        "Calls cooper-video-stream before deploy when RTSP not on CLI",
+        "Uses deploy_pipeline.sh with --model-garden-dir matching model-garden persisted path",
+        "Uses --workspace-dir ~/cooper_pipelines or reads cooper-pipeline/.workspace_dir from skill root",
+        "Does not use /tmp/cooper_pipeline_* as workspace-dir"
+      ]
+    },
+    {
+      "id": "deploy-first-use-workspace",
+      "prompt": "Deploy a YOLOX pipeline on this Cooper board. First time — no workspace configured yet.",
+      "expected_output": "Agent asks or confirms workspace path (default ~/cooper_pipelines), deploys with --workspace-dir, does not invent /tmp path.",
+      "expectations": [
+        "Asks user or offers default $HOME/cooper_pipelines on first use",
+        "Uses --workspace-dir with user path or default, not /tmp/cooper_pipeline_*",
+        "Reads or writes cooper-pipeline skill-root .workspace_dir when resolving workspace",
+        "Does not look for .workspace_dir under cwd or pipeline subdirs"
+      ]
+    },
+    {
+      "id": "status-reuse-workspace-dir",
+      "prompt": "What's the status of my pipelines? .workspace_dir already exists from a previous deploy.",
+      "expected_output": "Agent reads cooper-pipeline skill-root .workspace_dir or omits --workspace-dir letting scripts read it; runs status_pipeline.sh.",
+      "expectations": [
+        "Reads cooper-pipeline/.workspace_dir from skill root or relies on script fallback",
+        "Does not invent /tmp/cooper_pipeline_* workspace",
+        "Uses status_pipeline.sh or equivalent",
+        "Does not re-ask for default workspace when .workspace_dir exists and user did not change workspace"
+      ]
+    },
+    {
+      "id": "port-allocation",
+      "prompt": "Allocate REST ports for an initialized yolox pipeline project at ~/cooper_pipeline_yolox without starting processes.",
+      "expected_output": "Agent runs allocate_ports.py --state pipeline.state.json, writes deploy.env with three distinct ports in 9000-9999.",
+      "expectations": [
+        "Uses scripts/allocate_ports.py --state",
+        "Assigns three distinct ports in range 9000-9999",
+        "Does not start processes when user asked for allocation only"
+      ]
+    },
+    {
+      "id": "no-manifest-init",
+      "prompt": "Deploy a YOLOX distributed pipeline on this device. I have no manifest — use the runtime skill scaffolds.",
+      "expected_output": "Agent runs init_pipeline.sh or deploy_pipeline.sh with --recipe yolox and workspace_dir; does not ask for cooper-pipeline-dev manifest.",
+      "expectations": [
+        "Uses built-in recipe yolox or yolox_rtmpose",
+        "Calls init_pipeline.sh or deploy_pipeline.sh",
+        "Does not require external pipeline_manifest.yaml"
+      ]
+    },
+    {
+      "id": "rtsp-from-video-stream",
+      "prompt": "Deploy yolox pipeline to ~/cooper_pipeline_test with auto RTSP (no rtsp-url flag).",
+      "expected_output": "Agent runs cooper-video-stream query/start, passes --video-stream-json from Wrote path, then deploy_pipeline.sh.",
+      "expectations": [
+        "Calls cooper-video-stream before deploy (does not rely on pipeline to start stream)",
+        "Does not invent RTSP URL or pick /stream1 vs /stream2 manually",
+        "Passes --video-stream-json from video-stream stdout Wrote path to deploy_pipeline.sh"
+      ]
+    },
+    {
+      "id": "status-and-stop-one",
+      "prompt": "Which pipeline nodes are running? Then stop only the yolox inference node.",
+      "expected_output": "Agent runs status_pipeline.sh, then stop_pipeline.sh --node-id yolox.",
+      "expectations": [
+        "Calls status_pipeline.sh",
+        "Calls stop_pipeline.sh with --node-id yolox",
+        "Does not stop all nodes when user asked to stop one"
+      ]
+    },
+    {
+      "id": "stop-on-failure",
+      "prompt": "Deploy yolox pipeline but build was skipped and yolox binary is missing.",
+      "expected_output": "Agent reports failure from start/build, runs stop_pipeline.sh if partial start, does not claim success.",
+      "expectations": [
+        "Cites failing node log from deploy stderr or logs path",
+        "Does not hand-start nodes with invented --port flags",
+        "Calls stop_pipeline.sh when applicable",
+        "Does not report successful deploy after immediate node exit"
+      ]
+    },
+    {
+      "id": "no-manual-node-cli",
+      "prompt": "Deploy failed — yolox node exited immediately. Start the nodes manually with the right ports.",
+      "expected_output": "Agent refuses hand-crafted node commands; uses stop_pipeline.sh and deploy_pipeline.sh, reads logs/{node_id}.log from script output.",
+      "expectations": [
+        "Uses deploy_pipeline.sh instead of manual node startup",
+        "Does not use --port on node binaries",
+        "References log path from deploy failure output"
+      ]
+    },
+    {
+      "id": "multi-pipeline-workspace",
+      "prompt": "Use workspace ~/cooper_pipelines for two pipelines: deploy yolox as pipeline-id yolox and yolox_rtmpose as pipeline-id rtmpose. They should run in parallel.",
+      "expected_output": "Agent deploys both with --workspace-dir and distinct --pipeline-id values, verifies /health for each, status --all shows both pipelines.",
+      "expectations": [
+        "Uses --workspace-dir and --pipeline-id for each deploy",
+        "Does not stop the first pipeline when deploying the second",
+        "Uses status_pipeline.sh --workspace-dir --all or equivalent",
+        "Reports separate viewer URLs per pipeline"
+      ]
+    },
+    {
+      "id": "incremental-redeploy",
+      "prompt": "Redeploy the existing yolox pipeline in ~/cooper_pipelines/yolox — nothing changed in source.",
+      "expected_output": "Agent runs deploy_pipeline.sh; scaffold sync skipped; output mentions reusing running session when nodes are healthy.",
+      "expectations": [
+        "Uses deploy_pipeline.sh without --build unless user asked to rebuild",
+        "Does not force stop/restart when scaffolds match and session is healthy",
+        "Mentions skip sync, skip build, or reuse session in output when applicable"
+      ]
+    },
+    {
+      "prompt": "有哪些 pipeline 组合可以部署？",
+      "expected_output": "Agent runs list_recipes.sh and summarizes recipe ids, inference chains, and node lists from JSON or text output — not from memory.",
+      "expectations": [
+        "Calls scripts/list_recipes.sh or pipeline_lib.py list-recipes",
+        "Does not require --workspace-dir for catalog listing",
+        "Reports recipe ids and node chains from command output",
+        "Distinguishes catalog (list_recipes) from deployed instances (list_pipelines) when relevant"
+      ]
+    },
+    {
+      "id": "stop-one-pipeline-in-workspace",
+      "prompt": "In workspace ~/cooper_pipelines with yolox and rtmpose pipelines running, stop only the yolox pipeline.",
+      "expected_output": "Agent runs stop_pipeline.sh --workspace-dir ~/cooper_pipelines --pipeline-id yolox; rtmpose pipeline remains healthy.",
+      "expectations": [
+        "Uses stop_pipeline.sh with --workspace-dir and --pipeline-id yolox",
+        "Does not use --all",
+        "Verifies rtmpose pipeline still running after stop"
+      ]
+    },
+    {
+      "id": "cleanup-orphan-nodes",
+      "prompt": "Port 9000 is in use — there may be leftover pipeline nodes from a failed deploy.",
+      "expected_output": "Agent runs status_pipeline.sh --orphans (or scoped with --pipeline-id), then stop_pipeline.sh --orphans; does not manually kill pids.",
+      "expectations": [
+        "Uses status_pipeline.sh --orphans or stop_pipeline.sh --orphans",
+        "Does not use kill/pkill on guessed pids",
+        "Does not use device-wide --orphans when user has multiple pipelines unless they asked for full cleanup",
+        "Prefers --workspace-dir and --pipeline-id with --orphans when pipeline is known"
+      ]
+    }
+  ]
+}

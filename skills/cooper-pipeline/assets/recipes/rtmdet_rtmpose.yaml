@@ -1,0 +1,52 @@
+id: rtmdet_rtmpose
+description: RTMDet detection + RTMPose pose with dual MJPEG viewers
+
+models:
+  rtmdet:
+    model_name: RTMDet
+  rtmpose:
+    model_name: RTMPose
+
+nodes:
+  - id: image_pub
+    type: image_publisher
+    scaffold: image_publisher
+    dir: image_publisher
+    config:
+      buffer_frames: 10
+      publish_every_n: 3
+
+  - id: rtmdet
+    type: inference_first
+    scaffold: rtmdet_infer
+    dir: rtmdet_infer
+    binary_name: rtmdet_infer
+    upstream:
+      images: image_pub
+
+  - id: rtmpose
+    type: inference_next
+    scaffold: rtmpose_infer
+    dir: rtmpose_infer
+    binary_name: rtmpose_infer
+    upstream:
+      images: image_pub
+      inference: rtmdet
+    config:
+      rtmpose_threshold: 0.5
+
+  - id: viewer_rtmdet
+    type: display
+    scaffold: display
+    dir: display
+    upstream:
+      images: image_pub
+      inference: rtmdet
+
+  - id: viewer_rtmpose
+    type: display
+    scaffold: display
+    dir: display
+    upstream:
+      images: image_pub
+      inference: rtmpose

@@ -1,0 +1,2 @@
+# Machine-local SSH targets (see SKILL.md; use .device_ssh.example as schema)
+.device_ssh

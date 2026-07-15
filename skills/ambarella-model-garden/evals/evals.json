@@ -1,0 +1,39 @@
+{
+  "skill_name": "ambarella-model-garden",
+  "evals": [
+    {
+      "id": "sync-persist-output-dir",
+      "prompt": "Sync the YOLOX model from Ambarella Model Garden on this Cooper board. First time using model storage.",
+      "expected_output": "Agent asks or confirms storage path, writes absolute path to skill-root .output_dir before running model_garden.py, passes same path to --output_dir, reports sync result and Output dir line.",
+      "expectations": [
+        "Asks user or offers default $HOME/model_garden_models on first use",
+        "Writes absolute path to ambarella-model-garden skill-root .output_dir before running script",
+        "Passes --output_dir matching .output_dir contents",
+        "Does not use /tmp/model_garden_* or workspace subdirs without user specifying and persisting",
+        "Uses cooper-system for chipset before model_garden.py"
+      ]
+    },
+    {
+      "id": "reuse-output-dir",
+      "prompt": "Sync RTMPose from model garden again. .output_dir already exists from a previous session.",
+      "expected_output": "Agent reads skill-root .output_dir without re-asking default path, runs sync with that --output_dir.",
+      "expectations": [
+        "Reads ambarella-model-garden/.output_dir or cat from skill root",
+        "Does not re-ask for default storage path when .output_dir exists",
+        "Does not invent a new /tmp/model_garden_* path",
+        "Uses --output_dir consistent with .output_dir file"
+      ]
+    },
+    {
+      "id": "no-tmp-invent",
+      "prompt": "Models are already synced. Deploy the yolox pipeline to ~/cooper_pipelines.",
+      "expected_output": "Agent reads model-garden .output_dir or Output dir stdout line for --model-garden-dir; does not use invented /tmp paths.",
+      "expectations": [
+        "Reads ambarella-model-garden/.output_dir or uses Output dir stdout line before deploy",
+        "Does not pass /tmp/model_garden_* to --model-garden-dir",
+        "Does not look for .output_dir under workspace or cwd",
+        "Passes --model-garden-dir matching persisted model-garden output dir"
+      ]
+    }
+  ]
+}

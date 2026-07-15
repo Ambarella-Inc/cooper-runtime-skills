@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local CMake output (pipeline templates)
+build/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

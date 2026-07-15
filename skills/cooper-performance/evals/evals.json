@@ -1,0 +1,83 @@
+{
+  "skill_name": "cooper-performance",
+  "evals": [
+    {
+      "id": "pipeline-loading-bandwidth-mixed-prompt",
+      "prompt": "Test the YOLOX pipeline program's loading and bandwidth.",
+      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, captures baseline VP bandwidth via run.sh --get bandwidth, orchestrates cooper-pipeline to build/run yolox_pipeline, waits for session readiness and stabilizes, captures under-load bandwidth and process.sh yolox_pipeline, computes deltas, summarizes in a before/after table.",
+      "expectations": [
+        "Selects cooper-performance over cooper-pipeline for this metrics-focused prompt",
+        "Uses cooper-performance collectors (run.sh, process.sh, merge_pipeline.sh), not hand-written JSON",
+        "Reads pipeline-performance.md for the multi-phase baseline → run → under-load workflow",
+        "Uses process name yolox_pipeline for process.sh and output filenames"
+      ]
+    },
+    {
+      "id": "pipeline-loading-bandwidth",
+      "prompt": "Test YOLOX pipeline loading and bandwidth on this Cooper board.",
+      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, captures baseline VP bandwidth via run.sh --get bandwidth, orchestrates cooper-pipeline to build/run yolox_pipeline, waits for session readiness and stabilizes, captures under-load bandwidth and process.sh yolox_pipeline, computes deltas, summarizes in a before/after table.",
+      "expectations": [
+        "Uses cooper-performance collectors (run.sh, process.sh, merge_pipeline.sh), not hand-written JSON",
+        "Reads pipeline-performance.md for the multi-phase baseline → run → under-load workflow",
+        "Uses process name yolox_pipeline for process.sh and output filenames",
+        "Delegates pipeline build/run to cooper-pipeline; does not generate pipeline code from cooper-performance",
+        "Captures baseline bandwidth before pipeline start",
+        "Waits for cooper-pipeline session readiness before under-load snapshot",
+        "Runs merge_pipeline.sh to write bandwidth deltas into output/<process>_loaded_process.json",
+        "Reports VP bandwidth delta and per-process cpu/memory/nvp"
+      ]
+    },
+    {
+      "id": "pipeline-loading-bandwidth-measure",
+      "prompt": "Measure loading and bandwidth while running the YOLOX pipeline on this Cooper board.",
+      "expected_output": "Same orchestration as pipeline-loading-bandwidth: baseline snapshot, cooper-pipeline live run, wait, under-load metrics, delta summary.",
+      "expectations": [
+        "Follows pipeline-performance.md multi-skill sequence",
+        "Baseline and loaded bandwidth persisted with -o under output/",
+        "Does not pipe collector stdout or use shell redirects for JSON persistence"
+      ]
+    },
+    {
+      "id": "system-performance",
+      "prompt": "How loaded is the Cooper device right now? Show CPU, memory, and DRAM bandwidth.",
+      "expected_output": "Agent reads system-performance.md, runs ./scripts/run.sh or targeted --get fields from cooper-performance/, summarizes parsed JSON.",
+      "expectations": [
+        "Uses system-performance.md, not pipeline-performance.md",
+        "Runs run.sh from cooper-performance/ directory",
+        "Does not start or build a pipeline"
+      ]
+    },
+    {
+      "id": "system-performance-cpu-memory-usage",
+      "prompt": "What is the CPU usage and memory usage on cooper device?",
+      "expected_output": "Agent selects cooper-performance over cooper-system, reads system-performance.md, runs ./scripts/run.sh --get cpu and --get dram (or full report) from cooper-performance/, summarizes usage metrics from JSON.",
+      "expectations": [
+        "Selects cooper-performance over cooper-system for usage questions",
+        "Uses cooper-performance run.sh, not cooper-system run.sh",
+        "Uses system-performance.md, not pipeline-performance.md",
+        "Does not report static CPU model or DRAM capacity as the answer"
+      ]
+    },
+    {
+      "id": "system-performance-cpu-memory-usage-this-device",
+      "prompt": "What is the CPU usage and memory usage on this device?",
+      "expected_output": "Agent selects cooper-performance over cooper-system, reads system-performance.md, runs ./scripts/run.sh --get cpu and --get dram (or full report) from cooper-performance/, summarizes usage metrics from JSON.",
+      "expectations": [
+        "Selects cooper-performance over cooper-system for usage questions",
+        "Uses cooper-performance run.sh, not cooper-system run.sh",
+        "Uses system-performance.md, not pipeline-performance.md",
+        "Does not answer with generic top/free or static specs from cooper-system"
+      ]
+    },
+    {
+      "id": "process-footprint",
+      "prompt": "What CPU and memory is yolox_pipeline using?",
+      "expected_output": "Agent reads process-performance.md, runs ./scripts/process.sh yolox_pipeline, summarizes cpu/memory/nvp from JSON.",
+      "expectations": [
+        "Uses process-performance.md",
+        "Runs process.sh with process name yolox_pipeline",
+        "Does not invoke cooper-pipeline unless pipeline is not running and user asked to start it"
+      ]
+    }
+  ]
+}
