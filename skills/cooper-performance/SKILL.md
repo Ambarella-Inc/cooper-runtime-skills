@@ -44,5 +44,5 @@ Do not load all references—pick one row, then read that file only.
 ## Related skills
 
 - **cooper-system** — static specs; env/arch/on-device conventions ([SKILL.md](../cooper-system/SKILL.md))
-- **cooper-pipeline** — generate, build, and run `{name}_pipeline` binaries; session pid/log for readiness ([SKILL.md](../cooper-pipeline/SKILL.md))
+- **cooper-pipeline** — recipe/pipeline identity, process names to measure, and deploy/start/stop/status by skill name only; this skill never hard-codes those names or runs its scripts ([SKILL.md](../cooper-pipeline/SKILL.md))
 - **cooper-sdk** — installed `test_*` demos to correlate with process metrics ([SKILL.md](../cooper-sdk/SKILL.md))

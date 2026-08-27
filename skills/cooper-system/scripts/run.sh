@@ -10,28 +10,86 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/cooper_env.sh"
 
 # ---------- helper functions (unchanged) ----------
+get_cpu_cluster_count() {
+    # Priority: /proc/ambarella/cluster siblings → arch lookup → 1 (OS-visible only).
+    local sibling_count=0 arch
+    if [ -d /proc/ambarella/cluster ]; then
+        sibling_count=$(find /proc/ambarella/cluster -maxdepth 1 -type f 2>/dev/null | wc -l)
+        if [ "$sibling_count" -gt 0 ]; then
+            echo $((sibling_count + 1))
+            return
+        fi
+    fi
+
+    arch=$(cooper_resolve_arch 2>/dev/null || true)
+    if [ -n "$arch" ]; then
+        cooper_cluster_count_for_arch "$arch"
+        return
+    fi
+
+    echo 1
+}
+
 get_cpu_info() {
-    local model cores freq freq_ghz
+    local model cores clusters cores_total freq freq_ghz
     model=$(lscpu 2>/dev/null | awk -F: '/Model name/{print $2}' | sed 's/^ *//;q')
     [ -z "$model" ] && model=$(grep -m1 "model name" /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')
     [ -z "$model" ] && model="unknown"
     cores=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 0)
+    clusters=$(get_cpu_cluster_count)
+    cores_total=$((cores * clusters))
     freq=$(grep gclk_cortex /proc/ambarella/clock | awk '{print $2}')
     freq_ghz=$(awk "BEGIN {printf \"%.1fMHz\", $freq/1000000}")
-    echo "${model}|${cores}|${freq_ghz}"
+    echo "${model}|${cores}|${clusters}|${cores_total}|${freq_ghz}"
+}
+
+format_gb_from_mb() {
+    awk "BEGIN {printf \"%.1fGB\", $1/1024}"
+}
+
+get_dsp_cma_total_mb() {
+    local total_mb=0 region_mb
+    if [ ! -r /proc/ambarella/cma ]; then
+        echo 0
+        return
+    fi
+    while read -r region_mb; do
+        [ -n "$region_mb" ] && total_mb=$((total_mb + region_mb))
+    done < <(grep 'Total mmb size:' /proc/ambarella/cma 2>/dev/null | awk '{print $NF}' | sed 's/MB//')
+    echo "$total_mb"
+}
+
+get_cavalry_cma_total_mb() {
+    local total_mb=0
+    if [ -r /proc/ambarella/cavalry_cma ]; then
+        total_mb=$(grep 'Cavalry memory total size:' /proc/ambarella/cavalry_cma 2>/dev/null \
+            | awk '{gsub(/[(),]/, "", $7); gsub(/MB/, "", $7); print $7}')
+    fi
+    echo "${total_mb:-0}"
 }
 
 get_dram_info() {
     echo "duration=1000 interval=100 verbose=0" > /proc/ambarella/dram_statistics 2>/dev/null
 
-    local mem_kb size_gb bandwidth dram_freq_hz freq
-    mem_kb=$(grep MemTotal /proc/meminfo 2>/dev/null | awk '{print $2}')
-    size_gb=$(awk "BEGIN {printf \"%.0fGB\", $mem_kb/1024/1024}")
+    local os_mb dsp_mb cavalry_mb total_mb
+    local size_gb os_gb dsp_gb cavalry_gb bandwidth dram_freq_hz freq
+
+    os_mb=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+    [ -z "$os_mb" ] && os_mb=0
+    dsp_mb=$(get_dsp_cma_total_mb)
+    cavalry_mb=$(get_cavalry_cma_total_mb)
+    total_mb=$((os_mb + dsp_mb + cavalry_mb))
+
+    os_gb=$(format_gb_from_mb "$os_mb")
+    dsp_gb=$(format_gb_from_mb "$dsp_mb")
+    cavalry_gb=$(format_gb_from_mb "$cavalry_mb")
+    size_gb=$(format_gb_from_mb "$total_mb")
+
     bandwidth=$(awk '/Theory BW/{ for(i=1;i<=NF;i++) if($i=="BW:") { gsub(/[^0-9]/,"",$(i+1)); print $(i+1); } }' /proc/ambarella/dram_statistics)
 
     freq=$(grep ddr0 /proc/ambarella/clock | awk '{print $2}')
     dram_freq_hz=$(awk "BEGIN {printf \"%.1fMHz\", $freq/1000000}")
-    echo "${size_gb}|${bandwidth} MB/s|${dram_freq_hz}"
+    echo "${size_gb}|${os_gb}|${dsp_gb}|${cavalry_gb}|${bandwidth} MB/s|${dram_freq_hz}"
 }
 
 get_disk_space() {
@@ -71,9 +129,52 @@ get_vp_info() {
     echo "    ]"
 }
 
+# ---------- helper: format link speed from Mbps (int or float) ----------
+# Ethernet uses GbE suffix; WiFi uses Gbps/Mbps.
+format_link_speed() {
+    local mbps="$1" style="${2:-eth}"
+    awk -v v="$mbps" -v style="$style" 'BEGIN {
+        if (v+0 <= 0) exit 1
+        if (style == "wifi") {
+            if (v >= 1000) printf "%.1fGbps", v/1000
+            else if (v == int(v)) printf "%dMbps", v
+            else printf "%.1fMbps", v
+        } else {
+            if (v >= 1000) printf "%.1fGbE", v/1000
+            else printf "%dMbps", int(v)
+        }
+    }'
+}
+
+# WiFi: sysfs .../speed is often EINVAL; use iw / iwconfig tx bitrate.
+get_wifi_speed_mbps() {
+    local iface="$1" rate=""
+    if command -v iw >/dev/null 2>&1; then
+        rate=$(iw dev "$iface" link 2>/dev/null | awk '/tx bitrate:/{print $3; exit}')
+    fi
+    if [ -z "$rate" ] && command -v iwconfig >/dev/null 2>&1; then
+        rate=$(iwconfig "$iface" 2>/dev/null | sed -n 's/.*Bit Rate[=:]\([0-9.]*\).*/\1/p' | head -n1)
+    fi
+    echo "$rate"
+}
+
+# Ethernet: read sysfs speed (Mbps). May fail on some NICs even when the file exists.
+get_eth_speed_mbps() {
+    local iface="$1" rate=""
+    if [ -e "/sys/class/net/${iface}/speed" ]; then
+        rate=$(cat "/sys/class/net/${iface}/speed" 2>/dev/null || true)
+    fi
+    # Valid positive integer only (-1 / empty / garbage → unknown)
+    case "$rate" in
+        ''|*[!0-9]*) echo "" ;;
+        0) echo "" ;;
+        *) echo "$rate" ;;
+    esac
+}
+
 # ---------- helper: get network interfaces (JSON array) ----------
 get_networks_json() {
-    local ifaces iface link_type speed_str speed_val ip
+    local ifaces iface link_type speed_str speed_val ip speed_mbps
     ifaces=$(ip -o link show up 2>/dev/null | grep "state UP" | awk -F': ' '$2!="lo"{print $2}')
     if [ -z "$ifaces" ]; then
         echo "[]"
@@ -90,19 +191,21 @@ get_networks_json() {
             link_type="Ethernet"
         fi
 
-        # Get speed
-        speed_val="null"
-        if [ -f "/sys/class/net/${iface}/speed" ]; then
-            if [ -f "/sys/class/net/${iface}/speed" ]; then
-                speed_mbps=$(cat "/sys/class/net/${iface}/speed")
-                if [ "$speed_mbps" -ge 1000 ]; then
-                    speed_str=$(awk "BEGIN {printf \"%.1fGbE\", $speed_mbps/1000}")
-                else
-                    speed_str="${speed_mbps}Mbps"
-                fi
-                speed_val=${speed_str} #"\"$speed_str\""
+        # Get speed (WiFi cannot rely on sysfs .../speed)
+        speed_val="N/A"
+        speed_str=""
+        if [ "$link_type" = "WiFi" ]; then
+            speed_mbps=$(get_wifi_speed_mbps "$iface")
+            if [ -n "$speed_mbps" ]; then
+                speed_str=$(format_link_speed "$speed_mbps" wifi) || speed_str=""
+            fi
+        else
+            speed_mbps=$(get_eth_speed_mbps "$iface")
+            if [ -n "$speed_mbps" ]; then
+                speed_str=$(format_link_speed "$speed_mbps" eth) || speed_str=""
             fi
         fi
+        [ -n "$speed_str" ] && speed_val=$speed_str
 
         ip=$(ip addr show "$iface" | grep -w inet | awk '{print $2}'|cut -d/ -f1)
         [ -z "$ip" ] && ip="no ip"
@@ -179,19 +282,19 @@ get_username() {
 # ---------- assemble full JSON ----------
 build_json() {
     local cpu_info dram_info disk net_json vp_info os_info sdk user
-    local cpu_model cpu_cores cpu_freq
-    local dram_size dram_bw dram_freq
+    local cpu_model cpu_cores cpu_clusters cpu_cores_total cpu_freq
+    local dram_size dram_os dram_dsp dram_cavalry dram_bw dram_freq
     local vp_total vp_used vp_status vp_core vp_freq_hz vp_info vp_device
     local kernel build_date
     local hardware bsp hardware_info
 
     cpu_info=$(get_cpu_info)
-    IFS='|' read -r cpu_model cpu_cores cpu_freq <<EOF
+    IFS='|' read -r cpu_model cpu_cores cpu_clusters cpu_cores_total cpu_freq <<EOF
 $cpu_info
 EOF
 
     dram_info=$(get_dram_info)
-    IFS='|' read -r dram_size dram_bw dram_freq <<EOF
+    IFS='|' read -r dram_size dram_os dram_dsp dram_cavalry dram_bw dram_freq <<EOF
 $dram_info
 EOF
 
@@ -223,10 +326,15 @@ EOF
   "cpu": {
     "arch": "${cpu_model}",
     "cores": ${cpu_cores},
+    "clusters": ${cpu_clusters},
+    "cores_total": ${cpu_cores_total},
     "frequency": "${cpu_freq}"
   },
   "dram": {
     "size": "${dram_size}",
+    "os": "${dram_os}",
+    "dsp": "${dram_dsp}",
+    "cavalry": "${dram_cavalry}",
     "bandwidth": "${dram_bw}",
     "fequency": "${dram_freq}"
   },

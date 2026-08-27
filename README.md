@@ -91,7 +91,7 @@ Install the agent and skills on the host machine (for example, a development PC 
 | [cooper-peripheral](skills/cooper-peripheral/SKILL.md) | Connected cameras video source (VSRC) / video input (VIN), sensor status, and streaming readiness | Cooper device |
 | [cooper-performance](skills/cooper-performance/SKILL.md) | Live central processing unit (CPU), load, DRAM, bandwidth, and computer vision (CV) memory; per-process and pipeline metrics | Cooper device |
 | [cooper-pipeline](skills/cooper-pipeline/SKILL.md) | Deploy and run distributed Cooper REST pipelines from built-in recipes | Cooper device |
-| [cooper-remote-device](skills/cooper-remote-device/SKILL.md) | Secure shell (SSH) / remote sync (rsync) bridge to run any device skill on a remote board | Agent host |
+| [cooper-remote-device](skills/cooper-remote-device/SKILL.md) | Secure shell (SSH) / remote sync (rsync or tar/scp fallback) bridge to run any device skill on a remote board | Agent host |
 | [cooper-sdk](skills/cooper-sdk/SKILL.md) | Installed SDK libraries, tools, and `test_*` demos | Cooper device |
 | [cooper-system](skills/cooper-system/SKILL.md) | Hardware specifications: CPU / DRAM / vector processor (VP) / network, and `AMBARELLA_ARCH` resolution | Cooper device |
 | [cooper-video-stream](skills/cooper-video-stream/SKILL.md) | Start / stop / query fixed dual-stream real-time streaming protocol (RTSP) (Display 1920×1080 + Inference 720×480) | Cooper device |
@@ -134,7 +134,7 @@ The prompts below are examples.  The agent follows each skill's `SKILL.md` befor
 | Feature | Example Prompt | Expected Outcome |
 |---------|----------------|------------------|
 | Query | Is RTMPose downloaded for this chip name? | Yes or no; synchronized model filename is shown when present |
-| Synchronization | Download YOLOX for this board and run benchmarks | Model files are downloaded and benchmarking is completed with throughput summary |
+| Synchronization | Download YOLOX for this board and run benchmarks. | Model files are downloaded and benchmarking is completed with throughput summary |
 | Input / output (IO) schema | What are the IO shapes for this model? | IO tensor names, shapes, and data types are shown |
 
 Output files include `query_result.json`, `sync_result.json`, `local.json`, and `remote.json` under the skill output directory (path persisted in `.output_dir` at the skill root; default `$HOME/model_garden_models`).
@@ -144,7 +144,7 @@ Output files include `query_result.json`, `sync_result.json`, `local.json`, and 
 | Feature | Example Prompt | Expected Outcome |
 |---------|----------------|------------------|
 | Before debug | The pipeline failed, any known fixes? | Matching pitfalls from the expert guide index cited before retrying |
-| After fix | We fixed hold_data errors by … please record this | Verified entry added or updated in the expert guide index |
+| After fix | We fixed hold_data errors by … please record this. | Verified entry added or updated in the expert guide index |
 
 ### cooper-peripheral
 
@@ -163,23 +163,23 @@ The output is written to `/tmp/vsrc-info-<UTC+8 timestamp>.json`.
 | CPU / memory | What is the CPU usage and memory usage on this device? | CPU usage % and DRAM used versus total |
 | System load | What is the system load on this device? | 1 / 5 / 15-minute load averages (for example, 0.45 / 0.38 / 0.30) |
 | Bandwidth | What is the VP DRAM bandwidth usage? | VP and overall DRAM bandwidth and usage % |
-| Process | What is `test_nnctrl` performance on this Cooper device? | That process's CPU %, memory used, and neural vector processor (NVP) / CV usage |
-| Pipeline | Measure loading and bandwidth while running the pipeline | Summary of baseline versus under-load CPU, memory, NVP loading, and VP bandwidth while the pipeline runs |
+| Process | What is the performance of the running `test_nnctrl` process on this Cooper device? | That process's CPU %, memory used, and neural vector processor (NVP) / CV usage |
+| Pipeline | Measure loading and bandwidth while running the YOLOX pipeline. | Summary of baseline versus under-load CPU, memory, NVP loading, and VP bandwidth while the pipeline runs |
 
 ### cooper-pipeline
 
 | Feature | Example Prompt | Expected Outcome |
 |---------|----------------|------------------|
-| Live YOLOX | Run the YOLOX pipeline on this device | Live YOLOX inference with MJPEG viewer URL for overlay preview |
-| Multi-stage | Run the YOLOX RTMPose pipeline on this device | Detection and pose overlay on the MJPEG viewer |
+| Live YOLOX | Run the YOLOX pipeline on this device. | Live YOLOX inference with MJPEG viewer URL for overlay preview |
+| Multi-stage | Run the YOLOX RTMPose pipeline on this device. | Detection and pose overlay on the MJPEG viewer |
 | List / status | What pipeline recipes are available? | Available recipe IDs or status of running pipeline sessions |
 
 ### cooper-remote-device
 
 | Feature | Example Prompt | Expected Outcome |
 |---------|----------------|------------------|
-| Remote run | Run cooper-peripheral on board `192.168.1.10` | Sensor and readiness results from the remote board |
-| SSH setup | Connect to my Cooper board at `10.0.0.5` | Passwordless SSH key access configured and confirmed |
+| Remote run | Run cooper-peripheral on board `192.168.1.10`. | Sensor and readiness results from the remote board |
+| SSH setup | Connect to my Cooper board at `10.0.0.5`. | Passwordless SSH key access configured and confirmed |
 
 ### cooper-sdk
 
@@ -207,10 +207,10 @@ The output is written to `/tmp/vsrc-info-<UTC+8 timestamp>.json`.
 
 | Feature | Example Prompt | Expected Outcome |
 |---------|----------------|------------------|
-| Start | Start a stream on this device | Agent confirms Display / Inference streaming and localhost RTSP URLs; hints remote preview as `rtsp://<IP>:554/stream1` / `stream2`, or reports the stream was already active |
-| Start (sensor) | Start a stream on this device with sensor os08a10_mipi_brg | Same as Start; agent passes `--sensor os08a10_mipi_brg` (sensor module name only) |
+| Start | Start a stream on this device. | Agent confirms Display / Inference streaming and localhost RTSP URLs; hints remote preview as `rtsp://<IP>:554/stream1` / `stream2`, or reports the stream was already active |
+| Start (sensor) | Start a stream on this device with sensor os08a10_mipi_brg. | Same as Start; agent passes `--sensor os08a10_mipi_brg` (sensor module name only) |
 | Status | What is the stream status on this device? | Display (Stream A) and Inference (Stream B) streaming yes / no; resolution only when active |
-| Stop | Stop the stream preview on this device | Stop the stream or stream already inactive |
+| Stop | Stop the stream preview on this device. | Stop the stream or stream already inactive |
 
 Users can open the RTSP preview URL in the VideoLAN Client (VLC) player after a successful start.
 

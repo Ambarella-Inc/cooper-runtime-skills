@@ -33,8 +33,8 @@ POSSIBILITY OF SUCH DAMAGE.
 --]]
 
 _ea_lua_config_ = {
-	score_thr = 0.3,        -- Confidence threshold for filtering boxes (0.0 ~ 1.0)
-	iou_thr = 0.65,         -- IoU threshold for NMS (0.0 ~ 1.0)
+	score_thr = 0.5,        -- Confidence threshold for filtering boxes (0.0 ~ 1.0)
+	iou_thr = 0.5,          -- IoU threshold for NMS (0.0 ~ 1.0); 0.65 lets same-person dupes through
 	nms_pre = 5000,         -- Maximum number of boxes to keep before NMS
 	max_per_img = 100,      -- Maximum number of detections per image after NMS
 	num_classes = 80,       -- Number of object classes

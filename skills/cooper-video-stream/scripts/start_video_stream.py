@@ -30,15 +30,24 @@ DEFAULT_TEST_ENCODE = "test_encode"
 DEFAULT_RTSP_SERVER = "rtsp_server"
 DEFAULT_RTSP_PORT = 554
 LOCALHOST_RTSP_HOST = "127.0.0.1"
-END0_INTERFACE = "end0"
+DEFAULT_RTSP_INTERFACES = ("end0", "enP1p1s0")
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_START_SCRIPT = SCRIPT_DIR / "start_stream.sh"
+DEFAULT_LOAD_SENSOR_SCRIPT = SCRIPT_DIR / "load_sensor.sh"
+DEFAULT_ENCODE_SCRIPT = SCRIPT_DIR / "start_encode.sh"
 DEFAULT_STOP_SCRIPT = SCRIPT_DIR / "stop_stream.sh"
+LOAD_SENSOR_PERMISSION_EXIT = 10
+NEEDS_USER_ACTION_EXIT = 10
+SENSOR_LOAD_WAIT_SECONDS = 60.0
+MANUAL_COMMAND_RE = re.compile(r"^COOPER_MANUAL_COMMAND=(.*)$", re.MULTILINE)
+LOAD_SENSOR_RESULT_RE = re.compile(r"^COOPER_LOAD_SENSOR_RESULT=(\S+)", re.MULTILINE)
 DEFAULT_SENSOR_MODPROBE = (
     "max96712 id=0x01 dts_addr=1 use_max20087=0; "
     "os08a10_mipi_brg brg_id=0x1"
 )
 DEFAULT_SENSOR_MODULE = "os08a10_mipi_brg"
+DEFAULT_ENCODE_CODEC = "mjpeg"
+VALID_ENCODE_CODECS = ("mjpeg", "h264")
 
 CompleteFn = Callable[[str, "subprocess.Popen[str]"], bool]
 
@@ -117,8 +126,27 @@ def _empty_video_info() -> dict:
     return {
         "stream_a": stream_a,
         "stream_b": stream_b,
+        "encoding_active": False,
         "stream_active": False,
     }
+
+
+def is_encoding_active(video_info: dict | None) -> bool:
+    if not video_info:
+        return False
+    if "encoding_active" in video_info:
+        return bool(video_info.get("encoding_active"))
+    stream_a = video_info.get("stream_a") or {}
+    stream_b = video_info.get("stream_b") or {}
+    return bool(stream_a.get("streaming") or stream_b.get("streaming"))
+
+
+def apply_usable_stream_flags(video_info: dict, *, rtsp_running: bool) -> dict:
+    """encoding_active from encode; stream_active is encoding AND rtsp_server up."""
+    enc = is_encoding_active(video_info)
+    video_info["encoding_active"] = enc
+    video_info["stream_active"] = bool(enc and rtsp_running)
+    return video_info
 
 
 def _parse_ip_addr_show_output(text: str) -> str | None:
@@ -180,19 +208,39 @@ def _stream_id_for_entry(label: str, stream: dict) -> int | None:
     return None
 
 
-def _urls_for_stream(stream_id: int, end0_ip: str | None) -> dict[str, str]:
+def _resolve_rtsp_interfaces(cli: list[str] | None = None) -> tuple[str, ...]:
+    if cli:
+        return tuple(cli)
+    return DEFAULT_RTSP_INTERFACES
+
+
+def _probe_interface_hosts(interfaces: tuple[str, ...]) -> dict[str, str]:
+    hosts: dict[str, str] = {"localhost": LOCALHOST_RTSP_HOST}
+    for iface in interfaces:
+        ip = _interface_ipv4(iface)
+        if ip:
+            hosts[iface] = ip
+    return hosts
+
+
+def _urls_for_stream(stream_id: int, interface_hosts: dict[str, str]) -> dict[str, str]:
     urls = {"localhost": _rtsp_url(LOCALHOST_RTSP_HOST, stream_id)}
-    if end0_ip:
-        urls["end0"] = _rtsp_url(end0_ip, stream_id)
+    for iface, ip in interface_hosts.items():
+        if iface == "localhost":
+            continue
+        urls[iface] = _rtsp_url(ip, stream_id)
     return urls
 
 
-def build_rtsp_preview(video_info: dict) -> dict | None:
+def build_rtsp_preview(
+    video_info: dict,
+    rtsp_interfaces: tuple[str, ...] | None = None,
+) -> dict | None:
     """Build rtsp_preview for start JSON (cooper-pipeline contract)."""
-    end0_ip = _interface_ipv4(END0_INTERFACE)
-    hosts: dict[str, str] = {"localhost": LOCALHOST_RTSP_HOST}
-    if end0_ip:
-        hosts["end0"] = end0_ip
+    interfaces = _resolve_rtsp_interfaces(
+        list(rtsp_interfaces) if rtsp_interfaces else None
+    )
+    hosts = _probe_interface_hosts(interfaces)
 
     streams: list[dict] = []
     for label, key in (("A", "stream_a"), ("B", "stream_b")):
@@ -208,7 +256,7 @@ def build_rtsp_preview(video_info: dict) -> dict | None:
                 "role": stream.get("role"),
                 "path": _rtsp_path(stream_id),
                 "canvas_id": stream.get("canvas_id"),
-                "urls": _urls_for_stream(stream_id, end0_ip),
+                "urls": _urls_for_stream(stream_id, hosts),
             }
         )
 
@@ -217,6 +265,7 @@ def build_rtsp_preview(video_info: dict) -> dict | None:
 
     return {
         "port": DEFAULT_RTSP_PORT,
+        "interfaces": list(interfaces),
         "hosts": hosts,
         "streams": streams,
     }
@@ -275,11 +324,11 @@ def parse_show_stream_info(text: str) -> dict:
         elif label == "B":
             stream_b = parsed
 
-    stream_active = stream_a.get("streaming") or stream_b.get("streaming")
+    encoding_active = stream_a.get("streaming") or stream_b.get("streaming")
     info: dict = {
         "stream_a": stream_a,
         "stream_b": stream_b,
-        "stream_active": stream_active,
+        "encoding_active": encoding_active,
         # Legacy fields for cooper-pipeline RTSP derivation.
         "preview_streams": _legacy_preview_streams(stream_a, stream_b),
         "encode_streams": [
@@ -299,8 +348,41 @@ def normalize_sensor(sensor: str | None) -> str | None:
     return name
 
 
-def build_start_argv(start_script: Path, sensor: str | None = None) -> list[str]:
-    argv = ["bash", str(start_script)]
+def normalize_encode_codec(encode_codec: str | None) -> str:
+    """Return canonical encode codec: mjpeg (test_encode -m) or h264 (-h)."""
+    raw = (encode_codec or DEFAULT_ENCODE_CODEC).strip().lower()
+    if raw in ("mjpeg", "mjpg", "m"):
+        return "mjpeg"
+    if raw in ("h264", "h.264", "h"):
+        return "h264"
+    raise ValueError(
+        f"unsupported encode codec {encode_codec!r}; use one of: {', '.join(VALID_ENCODE_CODECS)}"
+    )
+
+
+def build_load_sensor_argv(load_script: Path, sensor: str | None = None) -> list[str]:
+    argv = ["bash", str(load_script)]
+    if sensor:
+        argv.append(sensor)
+    return argv
+
+
+def build_encode_argv(
+    encode_script: Path,
+    *,
+    encode_codec: str = DEFAULT_ENCODE_CODEC,
+) -> list[str]:
+    return ["bash", str(encode_script), "--encode-codec", encode_codec]
+
+
+def build_start_argv(
+    start_script: Path,
+    sensor: str | None = None,
+    *,
+    encode_codec: str = DEFAULT_ENCODE_CODEC,
+) -> list[str]:
+    """Legacy single-script argv (compat wrapper start_stream.sh)."""
+    argv = ["bash", str(start_script), "--encode-codec", encode_codec]
     if sensor:
         argv.append(sensor)
     return argv
@@ -310,14 +392,21 @@ def build_stop_argv(stop_script: Path) -> list[str]:
     return ["bash", str(stop_script)]
 
 
-def build_stream_script_options(sensor: str | None = None) -> dict:
-    """Fixed encode layout applied by start_stream.sh + lua preset."""
+def build_stream_script_options(
+    sensor: str | None = None,
+    *,
+    encode_codec: str = DEFAULT_ENCODE_CODEC,
+) -> dict:
+    """Fixed encode layout applied by load_sensor + start_encode + lua preset."""
     opts: dict = {
-        "script": "start_stream.sh",
+        "script": "start_encode.sh",
+        "load_sensor_script": "load_sensor.sh",
         "lua_config": "start_stream_A_1080p_stream_B_720p.lua",
         "stream_A": "1920x1080",
         "stream_B": "720x480",
         "vca_canvas": "720x480",
+        "encode_codec": encode_codec,
+        "encode_flag": "m" if encode_codec == "mjpeg" else "h",
     }
     if sensor:
         opts["sensor"] = sensor
@@ -325,6 +414,55 @@ def build_stream_script_options(sensor: str | None = None) -> dict:
         opts["sensor"] = "default"
         opts["default_sensor_modprobe"] = DEFAULT_SENSOR_MODPROBE
     return opts
+
+
+def parse_load_sensor_output(text: str) -> tuple[str | None, list[str]]:
+    """Return (COOPER_LOAD_SENSOR_RESULT, manual_commands)."""
+    clean = strip_ansi(text or "")
+    result_match = LOAD_SENSOR_RESULT_RE.search(clean)
+    result = result_match.group(1) if result_match else None
+    commands = [m.group(1).strip() for m in MANUAL_COMMAND_RE.finditer(clean) if m.group(1).strip()]
+    return result, commands
+
+
+def default_manual_modprobe_commands(sensor: str | None) -> list[str]:
+    if sensor:
+        return [f"sudo modprobe {sensor} vinc_id=0"]
+    return [
+        "sudo modprobe max96712 id=0x01 dts_addr=1 use_max20087=0",
+        "sudo modprobe os08a10_mipi_brg brg_id=0x1",
+    ]
+
+
+def summarize_needs_manual_modprobe(
+    *,
+    summary_output: str,
+    manual_commands: list[str],
+    sensor: str | None,
+) -> dict:
+    cmds = manual_commands or default_manual_modprobe_commands(sensor)
+    numbered = "\n".join(f"  {i}. {c}" for i, c in enumerate(cmds, 1))
+    return {
+        "readiness": "needs_manual_modprobe",
+        "summary": (
+            "Sensor load needs elevated privileges. Run the listed sudo command(s) "
+            "in your own terminal (do not send the password to the agent), then tell "
+            "the agent you have finished so start can continue."
+        ),
+        "stream_running": False,
+        "display_streaming": False,
+        "inference_streaming": False,
+        "errors_detected": False,
+        "manual_commands": cmds,
+        "user_hint": (
+            "Execute these command(s) locally, enter your password if prompted, then "
+            "reply that sensor load is done:\n"
+            f"{numbered}"
+        ),
+        "log_path": str(start_capture_log_path()) if start_capture_log_path().is_file() else None,
+        "run_folder": None,
+        "phase": "load_sensor",
+    }
 
 
 def build_stop_script_options() -> dict:
@@ -343,15 +481,22 @@ def _make_nonblocking(stream) -> None:
     fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
 
 
-def _read_stdout_chunk(stream, max_bytes: int = 65536) -> str:
+def _read_stdout_chunk(stream, max_bytes: int = 65536) -> str | None:
+    """Read a non-blocking stdout chunk.
+
+    Returns decoded text, ``""`` when the read would block, or ``None`` on EOF /
+    closed pipe (so callers can stop draining instead of spinning until timeout).
+    """
     if stream is None:
-        return ""
+        return None
     try:
         data = os.read(stream.fileno(), max_bytes)
     except BlockingIOError:
         return ""
     except OSError:
-        return ""
+        return None
+    if not data:
+        return None
     return data.decode("utf-8", errors="replace")
 
 
@@ -414,10 +559,12 @@ def summarize_video_info(
         summary = "No encode stream info in output (pipeline not started)."
 
     streaming_count = int(stream_a.get("streaming", False)) + int(stream_b.get("streaming", False))
+    enc = is_encoding_active(parsed)
     return {
         "readiness": readiness,
         "summary": summary,
-        "stream_running": parsed.get("stream_active", False),
+        "encoding_active": enc,
+        "stream_running": enc,
         "display_streaming": stream_a.get("streaming", False),
         "inference_streaming": stream_b.get("streaming", False),
         "preview_stream_count": streaming_count,
@@ -439,6 +586,7 @@ def summarize_start_from_script(
     exit_code: int | None,
     video_info: dict | None = None,
     rtsp_preview: dict | None = None,
+    rtsp_reconciled: bool = False,
 ) -> dict:
     has_error = bool(ERROR_RE.search(summary_output))
     ok = exit_code == 0 and not has_error
@@ -451,7 +599,7 @@ def summarize_start_from_script(
     elif has_error:
         readiness = "command_failed"
         brief = "ERROR in terminal output; stream start failed."
-    elif ok and video_info and video_info.get("stream_active"):
+    elif ok and video_info and is_encoding_active(video_info):
         readiness = "streaming"
         brief = "; ".join([_role_status_line(stream_a), _role_status_line(stream_b)])
     elif ok:
@@ -459,36 +607,45 @@ def summarize_start_from_script(
         brief = "Stream started; encode state pending or not yet reported."
     else:
         readiness = "startup_failed"
-        brief = "start_stream.sh did not complete successfully."
+        brief = "start_encode.sh did not complete successfully."
 
     init: dict = {
         "readiness": readiness,
         "summary": brief,
-        "stream_running": bool(video_info and video_info.get("stream_active")),
+        "encoding_active": is_encoding_active(video_info),
+        "stream_running": is_encoding_active(video_info),
         "display_streaming": stream_a.get("streaming", False),
         "inference_streaming": stream_b.get("streaming", False),
         "errors_detected": has_error,
         "log_path": str(start_capture_log_path()) if start_capture_log_path().is_file() else None,
         "run_folder": None,
+        "phase": "start_encode",
     }
-    if rtsp_preview:
-        init["rtsp_preview"] = rtsp_preview
-        hosts = rtsp_preview.get("hosts") or {}
-        end0_ip = hosts.get("end0")
-        if end0_ip:
-            init["end0_ip"] = end0_ip
-        else:
-            init["end0_ip"] = None
-            init["end0_ip_note"] = (
-                f"No IPv4 on {END0_INTERFACE}; only localhost RTSP URLs are available."
+    if rtsp_reconciled:
+        init["rtsp_reconciled"] = True
+        if readiness == "streaming":
+            init["summary"] = (
+                "Push stream restarted: encode was active but rtsp_server was not running; "
+                "stopped stale encode and ran start_encode.sh. "
+                f"{brief}"
             )
+        elif readiness == "command_failed":
+            init["summary"] = (
+                "Encode was active but rtsp_server was not running; "
+                f"pre-stop succeeded but start failed. {brief}"
+            )
+    if rtsp_preview:
+        _attach_rtsp_to_init(init, rtsp_preview)
     return init
 
 
-def enrich_active_stream_rtsp(video_info: dict) -> tuple[dict, dict | None]:
-    if not video_info.get("stream_active"):
+def enrich_active_stream_rtsp(
+    video_info: dict,
+    rtsp_interfaces: tuple[str, ...] | None = None,
+) -> tuple[dict, dict | None]:
+    if not is_encoding_active(video_info):
         return video_info, None
-    rtsp_preview = build_rtsp_preview(video_info)
+    rtsp_preview = build_rtsp_preview(video_info, rtsp_interfaces)
     return attach_rtsp_urls_to_video_info(video_info, rtsp_preview), rtsp_preview
 
 
@@ -497,14 +654,16 @@ def _attach_rtsp_to_init(init: dict, rtsp_preview: dict | None) -> None:
         return
     init["rtsp_preview"] = rtsp_preview
     hosts = rtsp_preview.get("hosts") or {}
-    end0_ip = hosts.get("end0")
-    if end0_ip:
-        init["end0_ip"] = end0_ip
-    else:
-        init["end0_ip"] = None
-        init["end0_ip_note"] = (
-            f"No IPv4 on {END0_INTERFACE}; only localhost RTSP URLs are available."
-        )
+    interfaces = tuple(rtsp_preview.get("interfaces") or DEFAULT_RTSP_INTERFACES)
+    interface_ips = {iface: hosts[iface] for iface in interfaces if iface in hosts}
+    if interface_ips:
+        init["interface_ips"] = interface_ips
+    missing = [iface for iface in interfaces if iface not in hosts]
+    if missing:
+        init["interface_ip_notes"] = [
+            f"No IPv4 on {iface}; RTSP URL omitted for that interface."
+            for iface in missing
+        ]
 
 
 def summarize_start_skipped_active(
@@ -574,7 +733,7 @@ def summarize_stop_from_script(
         brief = "ERROR in terminal output; stop may have failed."
     elif exit_code == 0:
         readiness = "stopped"
-        if video_info and not video_info.get("stream_active"):
+        if video_info and not is_encoding_active(video_info):
             brief = "; ".join([_role_status_line(stream_a), _role_status_line(stream_b)])
         else:
             brief = "Push stream stopped (stop_stream.sh)."
@@ -595,6 +754,16 @@ def summarize_stop_from_script(
 
 
 def write_payload(output: Path, payload: dict) -> None:
+    video_info = payload.get("video_info")
+    if isinstance(video_info, dict):
+        rtsp_running = bool(payload.get("rtsp_running", False))
+        apply_usable_stream_flags(video_info, rtsp_running=rtsp_running)
+        init = payload.get("initialization")
+        if isinstance(init, dict):
+            init["encoding_active"] = video_info["encoding_active"]
+            init["stream_running"] = video_info["stream_active"]
+            if "rtsp_running" in payload:
+                init["rtsp_running"] = payload["rtsp_running"]
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -620,7 +789,11 @@ def _capture_start_script_complete(buf: str, proc: subprocess.Popen[str]) -> boo
 
 
 def _drain_stdout(proc: subprocess.Popen[str], seconds: float = 3.0) -> str:
-    """Read any remaining stdout after Summary / Init (never block on live child)."""
+    """Read any remaining stdout after Summary / Init (never block on live child).
+
+    After pipe EOF, ``select`` can still report readable while ``read`` returns
+    empty — treat that as done so we do not spin until the full timeout.
+    """
     if not proc.stdout:
         return ""
     chunks: list[str] = []
@@ -635,10 +808,15 @@ def _drain_stdout(proc: subprocess.Popen[str], seconds: float = 3.0) -> str:
                 break
             continue
         piece = _read_stdout_chunk(stdout)
+        if piece is None:
+            # EOF / closed pipe — stop even if select stays readable.
+            break
         if piece:
             chunks.append(piece)
     if proc.poll() is not None:
-        chunks.append(_read_stdout_chunk(stdout))
+        piece = _read_stdout_chunk(stdout)
+        if piece:
+            chunks.append(piece)
     return strip_ansi("".join(chunks))
 
 
@@ -734,6 +912,37 @@ def popen_shell_script(
     return proc, None
 
 
+def run_captured_script(
+    argv: list[str],
+    *,
+    cwd: Path,
+    wait_seconds: float,
+    foreground: bool = False,
+) -> tuple[str, int | None, str]:
+    """Run a shell script via PTY (or foreground pipe); return (captured, exit_code, command)."""
+    command = format_command(argv)
+    if foreground:
+        proc, _ = popen_shell_script(argv, cwd=cwd)
+        raw = proc.communicate()[0] or ""
+        return strip_ansi(raw), proc.returncode, command
+
+    proc, capture_path = popen_start_stream(argv, cwd=cwd)
+    captured = wait_until_terminal(
+        proc,
+        wait_seconds,
+        log_path=None,
+        capture_path=capture_path,
+        complete=_capture_start_script_complete,
+    )
+    exit_code = proc.poll()
+    if exit_code is None:
+        try:
+            exit_code = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            exit_code = None
+    return captured, exit_code, command
+
+
 def wait_until_terminal(
     proc: subprocess.Popen[str],
     seconds: float,
@@ -783,6 +992,11 @@ def wait_until_terminal(
                 break
             continue
         piece = _read_stdout_chunk(stdout)
+        if piece is None:
+            # Pipe EOF: avoid spinning on a still-"readable" closed fd.
+            if terminal_seen() or proc.poll() is not None:
+                done = True
+            break
         if piece:
             chunks.append(piece)
             if terminal_seen():
@@ -792,9 +1006,16 @@ def wait_until_terminal(
     if done and stdout is not None:
         chunks.append(_drain_stdout(proc))
     elif stdout and proc.poll() is not None:
-        chunks.append(_read_stdout_chunk(stdout))
+        piece = _read_stdout_chunk(stdout)
+        if piece:
+            chunks.append(piece)
 
     return strip_ansi(_combined_capture(chunks, log_path, capture_path))
+
+
+def push_stream_fully_active(video_info: dict, *, rtsp_running: bool) -> bool:
+    """True when encode is streaming and rtsp_server is up."""
+    return is_encoding_active(video_info) and rtsp_running
 
 
 def is_rtsp_server_running(rtsp_server: str = DEFAULT_RTSP_SERVER) -> bool:
@@ -859,36 +1080,6 @@ def execute_stop_stream_script(
     return command, exit_code, video_info, summary_output
 
 
-def summarize_query_after_rtsp_reconcile(
-    parsed: dict,
-    *,
-    rtsp_running: bool,
-    auto_stopped: bool,
-    stop_failed: bool,
-) -> dict:
-    """Query summary after optional auto-stop when RTSP died but encode was active."""
-    stream_a = parsed.get("stream_a") or _empty_role_stream("display", "Stream A")
-    stream_b = parsed.get("stream_b") or _empty_role_stream("inference", "Stream B")
-    status_lines = "; ".join([_role_status_line(stream_a), _role_status_line(stream_b)])
-
-    readiness = "command_failed" if stop_failed else "ok"
-    summary = status_lines
-
-    streaming_count = int(stream_a.get("streaming", False)) + int(
-        stream_b.get("streaming", False)
-    )
-    return {
-        "readiness": readiness,
-        "summary": summary,
-        "stream_running": parsed.get("stream_active", False),
-        "display_streaming": stream_a.get("streaming", False),
-        "inference_streaming": stream_b.get("streaming", False),
-        "preview_stream_count": streaming_count,
-        "rtsp_running": rtsp_running,
-        "auto_stopped": auto_stopped,
-    }
-
-
 def fetch_stream_video_info(
     test_encode: str,
     *,
@@ -927,7 +1118,6 @@ def run_show_video_info(args: argparse.Namespace, output: Path, captured_at: str
     test_encode = args.test_encode
     command = format_command(build_query_argv(test_encode))
     query_wait = getattr(args, "query_wait", QUERY_WAIT_SECONDS)
-    stop_wait = getattr(args, "stop_wait", STOP_WAIT_SECONDS)
 
     parsed, summary_output, exit_code = fetch_stream_video_info(
         test_encode, query_wait=query_wait
@@ -948,6 +1138,7 @@ def run_show_video_info(args: argparse.Namespace, output: Path, captured_at: str
             "summary_output": "",
             "video_info": _empty_video_info(),
             "initialization": init,
+            "rtsp_running": False,
         }
         write_payload(output, payload)
         print(f"Wrote {output}")
@@ -961,56 +1152,18 @@ def run_show_video_info(args: argparse.Namespace, output: Path, captured_at: str
         and exit_code in (None, 0)
     )
     rtsp_running = is_rtsp_server_running()
-    auto_stopped = False
-    stop_failed = False
-    stop_command: str | None = None
-    stop_exit_code: int | None = None
-    stop_summary_output: str | None = None
-
+    init = summarize_video_info(
+        parsed,
+        exit_code=exit_code,
+        has_error=has_error or timed_out,
+    )
     if (
-        parsed.get("stream_active")
+        is_encoding_active(parsed)
         and not rtsp_running
         and not has_error
         and not timed_out
     ):
-        stop_script = Path(args.stop_script)
-        if not stop_script.is_file():
-            stop_failed = True
-            has_error = True
-        else:
-            stop_command, stop_exit_code, parsed, stop_summary_output = (
-                execute_stop_stream_script(
-                    stop_script,
-                    test_encode,
-                    stop_wait=stop_wait,
-                    query_wait=query_wait,
-                )
-            )
-            if stop_exit_code == 127:
-                stop_failed = True
-                has_error = True
-            elif stop_exit_code not in (0, None) or ERROR_RE.search(stop_summary_output or ""):
-                stop_failed = True
-                has_error = True
-            else:
-                auto_stopped = True
-                summary_output = stop_summary_output or summary_output
-
-    if auto_stopped or (parsed.get("stream_active") and not rtsp_running and stop_failed):
-        init = summarize_query_after_rtsp_reconcile(
-            parsed,
-            rtsp_running=rtsp_running,
-            auto_stopped=auto_stopped,
-            stop_failed=stop_failed,
-        )
-    else:
-        init = summarize_video_info(
-            parsed,
-            exit_code=exit_code,
-            has_error=has_error or timed_out,
-        )
-        init["rtsp_running"] = rtsp_running
-        init["auto_stopped"] = False
+        init["summary"] += "; rtsp_server not running (encode stale; start will reconcile)"
 
     if timed_out and init["readiness"] == "ok":
         init["readiness"] = "query_failed"
@@ -1025,10 +1178,8 @@ def run_show_video_info(args: argparse.Namespace, output: Path, captured_at: str
         stream_status = "binary_missing"
         script_exit = 127
     else:
-        stream_status = "command_failed" if exit_code not in (None, 0) or stop_failed else "ok"
+        stream_status = "command_failed" if exit_code not in (None, 0) else "ok"
         script_exit = exit_code if exit_code not in (None, 0) else (0 if stream_status == "ok" else 1)
-        if stop_failed and stop_exit_code not in (None, 0):
-            script_exit = stop_exit_code or 1
 
     payload = {
         "action": "show_video_info",
@@ -1041,22 +1192,10 @@ def run_show_video_info(args: argparse.Namespace, output: Path, captured_at: str
         "initialization": init,
         "rtsp_running": rtsp_running,
     }
-    if stop_command is not None:
-        payload["stop_command"] = stop_command
-        payload["stop_exit_code"] = stop_exit_code
-        if stop_summary_output is not None:
-            payload["stop_summary_output"] = stop_summary_output
-    if stream_status == "command_failed":
-        if stop_failed:
-            payload["error"] = (
-                f"rtsp_server not running; auto-stop failed (exit {stop_exit_code})"
-            )
-            if stop_summary_output and ERROR_RE.search(stop_summary_output):
-                payload["error"] += "; errors in stop output"
-        elif exit_code not in (None, 0):
-            payload["error"] = f"show-stream-info failed (exit {exit_code})"
-            if has_error:
-                payload["error"] += "; errors in output"
+    if stream_status == "command_failed" and exit_code not in (None, 0):
+        payload["error"] = f"show-stream-info failed (exit {exit_code})"
+        if has_error:
+            payload["error"] += "; errors in output"
 
     write_payload(output, payload)
     print(f"Wrote {output}")
@@ -1108,7 +1247,7 @@ def run_stop(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         )
     )
     # Only skip stop when idle is confirmed. Streaming (or unknown) always runs stop_stream.sh.
-    if state_reliable and not pre_video_info.get("stream_active"):
+    if state_reliable and not is_encoding_active(pre_video_info):
         init = summarize_stop_skipped_idle(pre_video_info)
         payload = {
             "action": "stop",
@@ -1121,6 +1260,7 @@ def run_stop(args: argparse.Namespace, output: Path, captured_at: str) -> int:
             "process_pid": None,
             "stream": stream_opts,
             "initialization": init,
+            "rtsp_running": is_rtsp_server_running(),
         }
         emit_payload(output, payload, init)
         return 0
@@ -1182,6 +1322,7 @@ def run_stop(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         "process_pid": None,
         "stream": stream_opts,
         "initialization": init,
+        "rtsp_running": is_rtsp_server_running(),
     }
     if stream_status == "command_failed":
         payload["error"] = f"Stop command failed (exit {exit_code})"
@@ -1195,34 +1336,57 @@ def run_stop(args: argparse.Namespace, output: Path, captured_at: str) -> int:
 
 
 def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
+    load_script = Path(getattr(args, "load_sensor_script", DEFAULT_LOAD_SENSOR_SCRIPT))
+    encode_script = Path(getattr(args, "encode_script", DEFAULT_ENCODE_SCRIPT))
+    # Legacy override: --start-script still points at the wrapper if callers set it.
     start_script = Path(args.start_script)
     sensor = normalize_sensor(getattr(args, "sensor", None) or None)
-    argv = build_start_argv(start_script, sensor)
-    command = format_command(argv)
-    stream_opts = build_stream_script_options(sensor)
+    try:
+        encode_codec = normalize_encode_codec(getattr(args, "encode_codec", None))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    load_argv = build_load_sensor_argv(load_script, sensor)
+    encode_argv = build_encode_argv(encode_script, encode_codec=encode_codec)
+    command = f"{format_command(load_argv)} && {format_command(encode_argv)}"
+    stream_opts = build_stream_script_options(sensor, encode_codec=encode_codec)
     query_wait = getattr(args, "query_wait", QUERY_WAIT_SECONDS)
+    stop_wait = getattr(args, "stop_wait", STOP_WAIT_SECONDS)
+    stop_script = Path(args.stop_script)
+    sensor_wait = getattr(args, "sensor_load_wait", SENSOR_LOAD_WAIT_SECONDS)
 
-    if not start_script.is_file():
-        msg = f"{start_script} not found"
-        print(f"error: {msg}", file=sys.stderr)
-        init = summarize_start_from_script(summary_output="", exit_code=127)
-        init["readiness"] = "binary_missing"
-        init["summary"] = f"{msg}. Ensure cooper-video-stream scripts are installed."
-        payload = {
-            "action": "start",
-            "stream_status": "binary_missing",
-            "command": command,
-            "captured_at": captured_at,
-            "exit_code": 127,
-            "error": msg,
-            "summary_output": "",
-            "video_info": _empty_video_info(),
-            "process_pid": None,
-            "stream": stream_opts,
-            "initialization": init,
-        }
-        emit_payload(output, payload, init)
-        return 127
+    if not load_script.is_file() or not encode_script.is_file():
+        missing = load_script if not load_script.is_file() else encode_script
+        # Fall back to legacy monolithic start_stream.sh if split scripts missing.
+        if start_script.is_file() and start_script.name == "start_stream.sh":
+            load_script = start_script
+            encode_script = start_script
+            load_argv = build_start_argv(start_script, sensor, encode_codec=encode_codec)
+            encode_argv = []
+            command = format_command(load_argv)
+            stream_opts["script"] = "start_stream.sh"
+            stream_opts.pop("load_sensor_script", None)
+        else:
+            msg = f"{missing} not found"
+            print(f"error: {msg}", file=sys.stderr)
+            init = summarize_start_from_script(summary_output="", exit_code=127)
+            init["readiness"] = "binary_missing"
+            init["summary"] = f"{msg}. Ensure cooper-video-stream scripts are installed."
+            payload = {
+                "action": "start",
+                "stream_status": "binary_missing",
+                "command": command,
+                "captured_at": captured_at,
+                "exit_code": 127,
+                "error": msg,
+                "summary_output": "",
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+            }
+            emit_payload(output, payload, init)
+            return 127
 
     pre_video_info, pre_output, query_exit = fetch_stream_video_info(
         args.test_encode, query_wait=query_wait
@@ -1254,8 +1418,17 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         or pre_video_info.get("stream_b", {}).get("reported")
         or (bool(pre_output.strip()) and query_exit in (0, None))
     )
-    if state_reliable and pre_video_info.get("stream_active"):
-        pre_video_info, rtsp_preview = enrich_active_stream_rtsp(pre_video_info)
+    rtsp_interfaces = _resolve_rtsp_interfaces(getattr(args, "rtsp_interface", None))
+    rtsp_running = is_rtsp_server_running()
+    rtsp_reconciled = False
+    pre_stop_command: str | None = None
+    pre_stop_summary: str | None = None
+    pre_stop_exit: int | None = None
+
+    if state_reliable and push_stream_fully_active(pre_video_info, rtsp_running=rtsp_running):
+        pre_video_info, rtsp_preview = enrich_active_stream_rtsp(
+            pre_video_info, rtsp_interfaces
+        )
         init = summarize_start_skipped_active(pre_video_info, rtsp_preview)
         payload = {
             "action": "start",
@@ -1268,19 +1441,152 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
             "process_pid": None,
             "stream": stream_opts,
             "initialization": init,
+            "rtsp_running": rtsp_running,
         }
         if rtsp_preview:
             payload["rtsp_preview"] = rtsp_preview
         emit_payload(output, payload, init)
         return 0
 
+    if state_reliable and is_encoding_active(pre_video_info) and not rtsp_running:
+        if not stop_script.is_file():
+            msg = (
+                f"{stop_script} not found; encode is streaming but rtsp_server is not running"
+            )
+            print(f"error: {msg}", file=sys.stderr)
+            init = summarize_start_from_script(summary_output=pre_output, exit_code=1)
+            init["readiness"] = "command_failed"
+            init["summary"] = (
+                "Encode is streaming but rtsp_server is not running; "
+                f"cannot reconcile without stop script. {msg}."
+            )
+            init["rtsp_running"] = False
+            payload = {
+                "action": "start",
+                "stream_status": "command_failed",
+                "command": command,
+                "captured_at": captured_at,
+                "exit_code": 1,
+                "error": msg,
+                "summary_output": pre_output,
+                "video_info": pre_video_info,
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+                "rtsp_running": False,
+            }
+            emit_payload(output, payload, init)
+            return 1
+
+        pre_stop_command, pre_stop_exit, _, pre_stop_summary = execute_stop_stream_script(
+            stop_script,
+            args.test_encode,
+            stop_wait=stop_wait,
+            query_wait=query_wait,
+        )
+        rtsp_reconciled = True
+        pre_output = pre_stop_summary or pre_output
+        if pre_stop_exit == 127:
+            msg = "bash not found on PATH during RTSP reconcile pre-stop"
+            print(f"error: {msg}", file=sys.stderr)
+            init = summarize_start_from_script(
+                summary_output=pre_stop_summary or "",
+                exit_code=127,
+                rtsp_reconciled=True,
+            )
+            init["readiness"] = "binary_missing"
+            init["summary"] = (
+                "Encode was active but rtsp_server was not running; pre-stop failed. "
+                f"{msg}."
+            )
+            init["rtsp_running"] = False
+            payload = {
+                "action": "start",
+                "stream_status": "binary_missing",
+                "command": command,
+                "captured_at": captured_at,
+                "exit_code": 127,
+                "error": msg,
+                "summary_output": pre_stop_summary or "",
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+                "rtsp_reconciled": True,
+                "pre_stop_command": pre_stop_command,
+                "pre_stop_exit_code": pre_stop_exit,
+                "rtsp_running": False,
+            }
+            emit_payload(output, payload, init)
+            return 127
+
+        if pre_stop_exit not in (0, None) or ERROR_RE.search(pre_stop_summary or ""):
+            msg = (
+                f"Encode was active but rtsp_server was not running; "
+                f"pre-stop failed (exit {pre_stop_exit})"
+            )
+            print(f"error: {msg}", file=sys.stderr)
+            init = summarize_start_from_script(
+                summary_output=pre_stop_summary or "",
+                exit_code=pre_stop_exit,
+                rtsp_reconciled=True,
+            )
+            init["readiness"] = "command_failed"
+            init["summary"] = msg
+            init["rtsp_running"] = False
+            payload = {
+                "action": "start",
+                "stream_status": "command_failed",
+                "command": command,
+                "captured_at": captured_at,
+                "exit_code": pre_stop_exit if pre_stop_exit not in (None, 0) else 1,
+                "error": msg,
+                "summary_output": pre_stop_summary or "",
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+                "rtsp_reconciled": True,
+                "pre_stop_command": pre_stop_command,
+                "pre_stop_exit_code": pre_stop_exit,
+                "rtsp_running": False,
+            }
+            emit_payload(output, payload, init)
+            return pre_stop_exit if pre_stop_exit not in (None, 0) else 1
+
     time.sleep(PRE_START_SETTLE_SECONDS)
 
+    scripts_cwd = load_script.parent
+    foreground = bool(getattr(args, "foreground", False))
+    load_captured = ""
+    load_exit: int | None = 0
+    load_command = format_command(load_argv)
+    encode_captured = ""
+    encode_exit: int | None = 0
+    encode_command = format_command(encode_argv) if encode_argv else ""
+
+    # --- Phase A: load_sensor (skipped when using legacy monolithic start_stream.sh) ---
+    two_phase = bool(encode_argv)
     try:
-        if args.foreground:
-            proc, capture_path = popen_shell_script(argv, cwd=start_script.parent)
+        if two_phase:
+            load_captured, load_exit, load_command = run_captured_script(
+                load_argv,
+                cwd=scripts_cwd,
+                wait_seconds=sensor_wait,
+                foreground=foreground,
+            )
         else:
-            proc, capture_path = popen_start_stream(argv, cwd=start_script.parent)
+            # Legacy: one shot start_stream.sh
+            load_captured, load_exit, load_command = run_captured_script(
+                load_argv,
+                cwd=scripts_cwd,
+                wait_seconds=args.startup_wait,
+                foreground=foreground,
+            )
+            encode_captured = load_captured
+            encode_exit = load_exit
+            encode_command = load_command
+            command = load_command
     except (FileNotFoundError, PermissionError, OSError) as exc:
         if isinstance(exc, FileNotFoundError):
             msg = "bash not found on PATH"
@@ -1297,6 +1603,7 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         else:
             init["readiness"] = "command_failed"
         init["summary"] = msg
+        init["phase"] = "load_sensor"
         payload = {
             "action": "start",
             "stream_status": stream_status,
@@ -1313,24 +1620,111 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         emit_payload(output, payload, init)
         return script_exit
 
-    if args.foreground:
-        raw = proc.communicate()[0] or ""
-        captured = strip_ansi(raw)
-        exit_code = proc.returncode
-    else:
-        captured = wait_until_terminal(
-            proc,
-            args.startup_wait,
-            log_path=None,
-            capture_path=capture_path,
-            complete=_capture_start_script_complete,
+    if two_phase:
+        load_summary = (
+            extract_failure_tail(load_captured)
+            if ERROR_RE.search(load_captured)
+            else load_captured.strip()
         )
-        exit_code = proc.poll()
-        if exit_code is None:
-            try:
-                exit_code = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                exit_code = None
+        load_result, manual_commands = parse_load_sensor_output(load_captured)
+        permission_needed = (
+            load_exit == LOAD_SENSOR_PERMISSION_EXIT
+            or load_result == "permission_required"
+        )
+        if permission_needed:
+            init = summarize_needs_manual_modprobe(
+                summary_output=load_summary,
+                manual_commands=manual_commands,
+                sensor=sensor,
+            )
+            payload = {
+                "action": "start",
+                "stream_status": "needs_user_action",
+                "command": load_command,
+                "captured_at": captured_at,
+                "exit_code": LOAD_SENSOR_PERMISSION_EXIT,
+                "summary_output": load_summary,
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+                "manual_commands": init["manual_commands"],
+                "rtsp_running": is_rtsp_server_running(),
+            }
+            emit_payload(output, payload, init)
+            return NEEDS_USER_ACTION_EXIT
+
+        load_ok = load_exit == 0 and not ERROR_RE.search(load_summary or "")
+        if not load_ok:
+            init = summarize_start_from_script(
+                summary_output=load_summary,
+                exit_code=load_exit if load_exit is not None else 1,
+            )
+            init["phase"] = "load_sensor"
+            init["readiness"] = (
+                "command_failed" if load_exit not in (0, None) or init.get("errors_detected")
+                else "startup_failed"
+            )
+            if load_exit not in (0, None):
+                init["summary"] = f"Sensor load failed (exit {load_exit})."
+            payload = {
+                "action": "start",
+                "stream_status": "command_failed",
+                "command": load_command,
+                "captured_at": captured_at,
+                "exit_code": load_exit if load_exit not in (None, 0) else 1,
+                "error": "Sensor load failed",
+                "summary_output": load_summary,
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+                "rtsp_running": is_rtsp_server_running(),
+            }
+            emit_payload(output, payload, init)
+            return payload["exit_code"]
+
+        # --- Phase B: start_encode ---
+        try:
+            encode_captured, encode_exit, encode_command = run_captured_script(
+                encode_argv,
+                cwd=scripts_cwd,
+                wait_seconds=args.startup_wait,
+                foreground=foreground,
+            )
+        except (FileNotFoundError, PermissionError, OSError) as exc:
+            msg = "bash not found on PATH" if isinstance(exc, FileNotFoundError) else str(exc)
+            script_exit = 127 if isinstance(exc, FileNotFoundError) else 1
+            init = summarize_start_from_script(summary_output="", exit_code=script_exit)
+            init["phase"] = "start_encode"
+            init["readiness"] = (
+                "binary_missing" if script_exit == 127 else "command_failed"
+            )
+            init["summary"] = msg
+            payload = {
+                "action": "start",
+                "stream_status": init["readiness"]
+                if init["readiness"] == "binary_missing"
+                else "command_failed",
+                "command": f"{load_command} && {format_command(encode_argv)}",
+                "captured_at": captured_at,
+                "exit_code": script_exit,
+                "error": msg,
+                "summary_output": load_summary,
+                "video_info": _empty_video_info(),
+                "process_pid": None,
+                "stream": stream_opts,
+                "initialization": init,
+            }
+            emit_payload(output, payload, init)
+            return script_exit
+
+        command = f"{load_command} && {encode_command}"
+        captured = f"{load_captured}\n{encode_captured}".strip()
+        exit_code = encode_exit
+    else:
+        captured = load_captured
+        exit_code = load_exit
 
     summary_output = (
         extract_failure_tail(captured) if ERROR_RE.search(captured) else captured.strip()
@@ -1340,12 +1734,15 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
     rtsp_preview: dict | None = None
     if script_ok:
         video_info, _, _ = fetch_stream_video_info(args.test_encode)
-        video_info, rtsp_preview = enrich_active_stream_rtsp(video_info)
+        video_info, rtsp_preview = enrich_active_stream_rtsp(
+            video_info, rtsp_interfaces
+        )
     init = summarize_start_from_script(
         summary_output=summary_output,
         exit_code=exit_code,
         video_info=video_info,
         rtsp_preview=rtsp_preview,
+        rtsp_reconciled=rtsp_reconciled,
     )
 
     if init["readiness"] == "streaming":
@@ -1366,10 +1763,24 @@ def run_start(args: argparse.Namespace, output: Path, captured_at: str) -> int:
         "exit_code": exit_code,
         "summary_output": summary_output,
         "video_info": video_info,
-        "process_pid": proc.pid if proc.poll() is None else None,
+        "process_pid": None,
         "stream": stream_opts,
         "initialization": init,
+        "rtsp_running": is_rtsp_server_running(),
     }
+    if two_phase:
+        payload["load_sensor_command"] = load_command
+        payload["load_sensor_exit_code"] = load_exit
+        payload["encode_command"] = encode_command
+        payload["encode_exit_code"] = encode_exit
+    if rtsp_reconciled:
+        payload["rtsp_reconciled"] = True
+        if pre_stop_command:
+            payload["pre_stop_command"] = pre_stop_command
+        if pre_stop_summary:
+            payload["pre_stop_summary_output"] = pre_stop_summary
+        if pre_stop_exit is not None:
+            payload["pre_stop_exit_code"] = pre_stop_exit
     if rtsp_preview:
         payload["rtsp_preview"] = rtsp_preview
     if stream_status == "command_failed":
@@ -1386,8 +1797,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Start (default): python3 scripts/start_video_stream.py [--sensor SENSOR_NAME]. "
+            "Start (default): python3 scripts/start_video_stream.py "
+            "[--encode-codec {mjpeg,h264}] [--sensor SENSOR_NAME]. "
+            "If readiness is needs_manual_modprobe, show manual_commands to the user, "
+            "wait for confirmation, then run start again. "
             "Stop: --stop — no extra flags. Query: --show-video-info."
+        ),
+    )
+    parser.add_argument(
+        "--encode-codec",
+        default=DEFAULT_ENCODE_CODEC,
+        choices=VALID_ENCODE_CODECS,
+        help=(
+            "Encode format for test_encode stream A/B: mjpeg uses -m (default), "
+            "h264 uses -h"
         ),
     )
     parser.add_argument(
@@ -1395,7 +1818,7 @@ def main() -> int:
         default=None,
         metavar="SENSOR_NAME",
         help=(
-            "Optional kernel module name passed to start_stream.sh "
+            "Optional kernel module name passed to load_sensor.sh "
             f"(default bring-up: {DEFAULT_SENSOR_MODULE}; "
             f"explicit {DEFAULT_SENSOR_MODULE} uses the same default)"
         ),
@@ -1414,6 +1837,18 @@ def main() -> int:
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--load-sensor-script",
+        type=Path,
+        default=DEFAULT_LOAD_SENSOR_SCRIPT,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--encode-script",
+        type=Path,
+        default=DEFAULT_ENCODE_SCRIPT,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--stop-script",
         type=Path,
         default=DEFAULT_STOP_SCRIPT,
@@ -1423,6 +1858,12 @@ def main() -> int:
         "--startup-wait",
         type=float,
         default=90.0,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--sensor-load-wait",
+        type=float,
+        default=SENSOR_LOAD_WAIT_SECONDS,
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
@@ -1468,6 +1909,16 @@ def main() -> int:
         "--show-video-info",
         action="store_true",
         help="Query encode stream state (test_encode --show-stream-info)",
+    )
+    parser.add_argument(
+        "--rtsp-interface",
+        action="append",
+        dest="rtsp_interface",
+        metavar="IFACE",
+        help=(
+            "Network interface to probe for RTSP host IP (repeatable). "
+            f"Default: {', '.join(DEFAULT_RTSP_INTERFACES)}"
+        ),
     )
     args = parser.parse_args()
     if args.stop and args.show_video_info:

@@ -10,11 +10,10 @@ models:
 nodes:
   - id: image_pub
     type: image_publisher
-    scaffold: image_publisher
-    dir: image_publisher
+    scaffold: image_publisher_py
+    dir: image_publisher_py
     config:
-      buffer_frames: 10
-      publish_every_n: 3
+      buffer_frames: 30
 
   - id: yolox
     type: inference_first
@@ -37,16 +36,16 @@ nodes:
 
   - id: viewer_yolox
     type: display
-    scaffold: display
-    dir: display
+    scaffold: display_py
+    dir: display_py
     upstream:
       images: image_pub
       inference: yolox
 
   - id: viewer_rtmpose
     type: display
-    scaffold: display
-    dir: display
+    scaffold: display_py
+    dir: display_py
     upstream:
       images: image_pub
       inference: rtmpose

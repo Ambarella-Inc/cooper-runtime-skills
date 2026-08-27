@@ -23,7 +23,10 @@ and that path was used for init/deploy (which persists to `.workspace_dir`).
 
 Omit `--workspace-dir` on later commands when `.workspace_dir` exists and user did not specify
 a different workspace.
-Each pipeline requires **`--pipeline-id`** and lives in a subdirectory:
+Each pipeline requires **`--pipeline-id`** and lives in a subdirectory.
+**Default:** `--pipeline-id` equals the recipe id (e.g. `yolox`, `yolox_rtmpose`).
+Add a suffix only for parallel instances of the same recipe (e.g. `yolox_2`).
+Do not invent `_test` / `_demo` / timestamp suffixes.
 
 | Path | Purpose |
 |------|---------|
@@ -53,9 +56,76 @@ when skill scaffold content differs (hash compare; ignores `install/`, `build/`,
 ## Parallel pipelines
 
 - Deploy/start/stop are **scoped per `--pipeline-id`** — other pipelines keep running.
+- **Node topology reuse (default):** before start, deploy builds a workspace catalog of
+  healthy running nodes and matches each recipe node by a strict **NodeKey**
+  (`type` + `scaffold` + `config_digest` + `rtsp_url` for publishers + resolved
+  `upstream` keys). For inference nodes, `lua_path` / `label_path` digests use **file
+  content** (not absolute path), so identical scaffold copies under different
+  `pipeline_id` dirs can reuse. Match → **reuse** (inject URL only; **never restart**
+  the provider). No match → **start** a new process under the owner pipeline directory.
+- **Display skip:** if upstream inference is reused (or an identical viewer already
+  exists), the display node is **`skip_viewer`** (no local process).
+- Multiple image publishers may coexist when RTSP or publisher config digests differ.
 - Process `--node-id` uses prefix `{pipeline_id}_{logical_id}` (e.g. `ID_yolox`) for
   pidfiles under `/tmp/cooper-pipeline-*.pid`.
-- Port allocation skips ports reserved in sibling `deploy.env` files and ports in use.
+- Port allocation only assigns ports to **start** nodes; reuse URLs are written into
+  `deploy.env` without a local port. Reserved ports come from **live** providers
+  (`node_index`) and ports that still bind — stale `deploy.env` lists alone do not
+  block allocation. Reusing `deploy.env` on start re-checks start ports; any conflict
+  triggers a full reallocate.
+
+### Reuse controls (`deploy_pipeline.sh`)
+
+| Flag | Behavior |
+|------|----------|
+| _(default)_ | NodeKey match → reuse / skip_viewer; else start |
+| `--no-reuse` | Force **start** for every node (including new viewers) |
+| `--image-publisher-url URL` | Escape hatch: force-reuse that URL for recipe `image_pub` (skips digest match) |
+
+`pipeline.state.json` nodes record `deploy_action` (`start` \| `reuse` \| `skip_viewer`) and
+optional `reused_from`. Workspace `node_index.json` tracks providers and consumer
+pipeline ids for refcounted stop.
+
+Stopping a pipeline only kills nodes this pipeline **started** when no other pipeline
+still consumes them; reuse/skip entries are unregistered only. A missing session still
+sweeps this pipeline's pidfiles, but **skips** processes that `node_index.json` shows
+other pipelines still consume (same refcount as a live session). After stop, `deploy.env`
+**ports/urls** are rewritten to only kept owned providers (and remaining session start
+nodes on partial stop), and **`reuse_plan` is cleared** (or filtered to remaining
+session nodes) so it does not describe dead bindings. `stop_pipeline.sh --all`
+stops every pipeline (including pidfile sweep when a session is missing), remaining
+providers, **and** a device-wide orphan sweep, then clears leftover deploy.env ports.
+Mid-start / health failures **roll back**
+nodes already started in that deploy (and undo reuse consumers); session is written
+only after all nodes are healthy.
+
+### Overlapping recipes
+
+Deploy **automatically folds** overlapping subgraphs via NodeKey reuse (e.g. deploy
+`yolox` then `yolox_rtmpose` → reuse `image_pub` + `yolox`, skip `viewer_yolox`, start
+`rtmpose` + `viewer_rtmpose`). Prefer a single longer recipe when that matches the user
+goal; parallel non-overlapping detectors (`yolox` + `rtmdet`) still start separate chains.
+
+| User goal | Deploy | Notes |
+|-----------|--------|-------|
+| YOLOX detection + RTMPose | `yolox_rtmpose`, or `yolox` then `yolox_rtmpose` (auto-reuse) | Second deploy does not restart reused pub/infer |
+| RTMDet detection + RTMPose | `rtmdet_rtmpose` | Same folding rules |
+| Compare two detectors in parallel | `yolox` + `rtmdet` | Separate NodeKeys → both start |
+
+Use `--no-reuse` only when you intentionally want duplicate processes.
+
+### Start all / listed / multi-turn pipelines (Agent UX)
+
+`list_recipes.sh --workspace-dir WS --resolve ID,ID|all` folds against **both** the
+request and **already-running** recipes (`deploy` / `covered` / `already_running`).
+
+When the user asks over **one or many turns**:
+
+1. Always pass `--workspace-dir` into `--resolve` after the first deploy in a workspace.
+2. For **each** name the user asked for, report **started**, **already running**, or
+   **covered by \<longer\>** — never drop a listed name from the summary.
+3. Extending a short with a long (分多次): deploy the long; NodeKey reuse keeps prior
+   pub/infer pids; say so explicitly.
 
 ## Deploy sequence
 
@@ -73,9 +143,11 @@ Manual steps (same inputs as deploy):
 
 **Incremental deploy:** compares workspace node dirs to skill `assets/scaffold/` (SHA-256 per
 file; ignores workspace artifacts `install/`, `build/`, `params/`). When scaffolds match and
-`.session.json` shows all nodes running with `/health` OK, deploy prints
-`reusing running session` and skips stop/allocate/start. Scaffold drift triggers re-sync,
-rebuild, and restart. Use `--build` to force re-sync/rebuild, `--restart` to force a fresh start.
+`.session.json` shows required nodes healthy (`start` running, `reuse` URL ok,
+`skip_viewer` allowed), deploy prints `reusing running session` and skips
+stop/allocate/start. Scaffold drift or `--restart` triggers re-plan; only **start** nodes
+are synced/built/started. Reused providers are never restarted. Use `--build` to force
+rebuild of start nodes; `--no-reuse` to force start for every node.
 
 ## Scripts
 
@@ -89,7 +161,7 @@ rebuild, and restart. Use `--build` to force re-sync/rebuild, `--restart` to for
 | `list_recipes.sh` | Built-in recipe catalog (`assets/recipes/*.yaml`) |
 | `list_pipelines.sh` | `--workspace-dir` → registered pipelines |
 | `status_pipeline.sh` | One pipeline (`--pipeline-id`), `--all`, `--orphans`, or `--state` |
-| `stop_pipeline.sh` | Stop one pipeline, one node, `--all`, or `--orphans` (scoped with `--pipeline-id`) |
+| `stop_pipeline.sh` | Stop one pipeline, one node, `--all` (sessions + providers + device-wide orphans), or `--orphans` (scoped with `--pipeline-id`) |
 
 Manifest-based deploy is rejected; use recipe + state workflow.
 
@@ -137,5 +209,6 @@ deploy inputs; node `upstream` in recipes is inter-node REST wiring only.
 
 ## Build
 
-C++ nodes: `scripts/build.sh --node-dir …` (requires `AMBARELLA_ARCH` in environment).
+Python nodes (`image_publisher`, `display`): `pip install -r requirements.txt`.
+C++ inference nodes: `scripts/build.sh --node-dir …` (requires `AMBARELLA_ARCH` in environment).
 Agent exports via cooper-system before build.

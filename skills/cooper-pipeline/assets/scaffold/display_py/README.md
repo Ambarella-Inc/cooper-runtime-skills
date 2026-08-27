@@ -2,8 +2,8 @@
 
 Python MJPEG preview: inference JSON + aligned JPEG → OSD → Bottle `/mjpeg`.
 
-**Multi-network pipelines:** deploy one instance per inference stage (different manifest `id`,
-port, `--node-id`, and `--upstream-inference-url`). See [nodes/display.md](../../references/nodes/display.md).
+**Multi-network pipelines:** deploy one instance per inference stage (different recipe
+node `id`, port, `--node-id`, and `--upstream-inference-url`).
 
 ## Setup
 
@@ -46,5 +46,3 @@ pgrep -a -f 'cooper-pipeline:viewer'
 cat /tmp/cooper-pipeline-viewer.pid
 kill "$(cat /tmp/cooper-pipeline-viewer.pid)"
 ```
-
-See [nodes/display.md](../../references/nodes/display.md).

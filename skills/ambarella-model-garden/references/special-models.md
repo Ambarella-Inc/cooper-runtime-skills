@@ -1,6 +1,6 @@
 # Special Model Rules
 
-Default file selection uses `{chipset}_*.bin`. Two models deviate from this pattern.
+Default file selection uses `{chipset}_*.bin`. Archive bundles and LongCLIP deviate from this pattern.
 
 ## Default (most models)
 
@@ -10,25 +10,33 @@ For a given `--chipset` (e.g. `n1-655`):
 - **Benchmark**: each matching `.bin` is tested with `test_nnctrl`
 - **Storage**: `{output_dir}/{ShortName}/n1-655_*.bin`
 
-## LLaVA-OneVision
+## Archive bundle models (generic)
+
+Any model whose HuggingFace repo ships `{chipset}_*.tar` or `{chipset}_*.tar.gz` is handled the same way — no per-model whitelist. Examples: **LLaVA-OneVision**, **Florence2**, **InternVL3.5**, **Moondream2**.
 
 | Aspect | Behavior |
 |--------|----------|
-| Remote files | `{chipset}_*.tar` (not `.bin`) |
-| After download | Script auto-extracts tar to a sibling directory (same name minus `.tar`) |
-| `extracted_path` | Relative path to extraction directory, stored in `local.json` and result JSON |
-| Benchmark | Script searches extracted directory for testable `{chipset}_*.bin` files |
+| Remote files | `{chipset}_*.tar` or `{chipset}_*.tar.gz` (not standalone `.bin`) |
+| After download | Script auto-extracts each archive to a sibling directory (filename minus `.tar` / `.tar.gz`) |
+| `extracted_dirs` | Relative paths to all extraction directories, stored in `local.json` and result JSON |
+| Benchmark | Searches the model directory for `{chipset}_*.bin`; if the model has archives but none match, sync succeeds with empty `benchmarks[]` (bundle-only models) |
 
 Example with `--chipset n1-655`:
 
 ```
-LLaVA-OneVision/
-├── n1-655_llava.tar
-└── n1-655_llava/              ← extracted_path
-    └── n1-655_llava_encoder.bin
+Florence2/
+├── n1-655_florence2_0.23B.tar.gz
+└── n1-655_florence2_0.23B/              ← extracted_dirs[0]
+    └── …
+
+InternVL3.5/
+├── n1-655_internvl_3.5_2B.tar.gz
+├── n1-655_internvl_3.5_2B/
+├── n1-655_internvl_3.5_4B.tar.gz
+└── n1-655_internvl_3.5_4B/              ← multiple extracted_dirs
 ```
 
-Re-sync removes old extracted directory if the tar file is replaced.
+Re-sync removes old extracted directories when the corresponding archive file is replaced or removed.
 
 ## LongCLIP
 

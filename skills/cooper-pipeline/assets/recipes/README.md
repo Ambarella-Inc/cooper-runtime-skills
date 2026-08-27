@@ -1,16 +1,13 @@
-# Pipeline recipes (runtime)
+# Pipeline recipes (runtime catalog)
 
-YAML definitions for deployable pipeline topologies under this directory.
-
-## List available recipes
+Synced YAML from cooper-pipeline-dev. Do not author recipes here.
 
 ```bash
 /path/to/cooper-pipeline/scripts/list_recipes.sh
-/path/to/cooper-pipeline/scripts/list_recipes.sh --json
 ```
-
-Do not maintain a duplicate recipe table here — `list_recipes.sh` reads `*.yaml` in this directory.
 
 Every recipe includes at least one **display** node (one per inference stage).
 
-Deploy with `--recipe RECIPE_ID` where `RECIPE_ID` matches a file `{id}.yaml` in this folder.
+To add or change a recipe, edit YAML under cooper-pipeline-dev `assets/recipes/`,
+update that skill’s recipe docs if topology changed, then run its
+`scripts/sync_to_runtime.sh` (or `sync_recipes_to_runtime.sh`).

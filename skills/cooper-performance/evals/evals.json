@@ -4,33 +4,33 @@
     {
       "id": "pipeline-loading-bandwidth-mixed-prompt",
       "prompt": "Test the YOLOX pipeline program's loading and bandwidth.",
-      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, captures baseline VP bandwidth via run.sh --get bandwidth, orchestrates cooper-pipeline to build/run yolox_pipeline, waits for session readiness and stabilizes, captures under-load bandwidth and process.sh yolox_pipeline, computes deltas, summarizes in a before/after table.",
+      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, asks skill cooper-pipeline for label/process names, captures baseline VP bandwidth via run.sh --get bandwidth, invokes cooper-pipeline to deploy/start and wait for readiness, captures under-load bandwidth and process.sh with names from cooper-pipeline, merges deltas, summarizes in a before/after table.",
       "expectations": [
         "Selects cooper-performance over cooper-pipeline for this metrics-focused prompt",
         "Uses cooper-performance collectors (run.sh, process.sh, merge_pipeline.sh), not hand-written JSON",
-        "Reads pipeline-performance.md for the multi-phase baseline → run → under-load workflow",
-        "Uses process name yolox_pipeline for process.sh and output filenames"
+        "Reads pipeline-performance.md for the multi-phase resolve → baseline → deploy → under-load workflow",
+        "Gets <label> and <process> from skill cooper-pipeline; does not hard-code binary/process names"
       ]
     },
     {
       "id": "pipeline-loading-bandwidth",
       "prompt": "Test YOLOX pipeline loading and bandwidth on this Cooper board.",
-      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, captures baseline VP bandwidth via run.sh --get bandwidth, orchestrates cooper-pipeline to build/run yolox_pipeline, waits for session readiness and stabilizes, captures under-load bandwidth and process.sh yolox_pipeline, computes deltas, summarizes in a before/after table.",
+      "expected_output": "Agent applies cooper-performance (not cooper-pipeline alone): reads pipeline-performance.md, asks skill cooper-pipeline for label/process names, captures baseline VP bandwidth via run.sh --get bandwidth, invokes cooper-pipeline to deploy/start and wait for readiness, captures under-load bandwidth and process.sh with names from cooper-pipeline, merges deltas, summarizes in a before/after table.",
       "expectations": [
         "Uses cooper-performance collectors (run.sh, process.sh, merge_pipeline.sh), not hand-written JSON",
-        "Reads pipeline-performance.md for the multi-phase baseline → run → under-load workflow",
-        "Uses process name yolox_pipeline for process.sh and output filenames",
-        "Delegates pipeline build/run to cooper-pipeline; does not generate pipeline code from cooper-performance",
+        "Reads pipeline-performance.md for the multi-phase resolve → baseline → deploy → under-load workflow",
+        "Gets <label> and <process> from skill cooper-pipeline; does not hard-code binary/process names",
+        "Delegates pipeline lifecycle to skill cooper-pipeline (skill_view); does not run cooper-pipeline scripts from cooper-performance",
         "Captures baseline bandwidth before pipeline start",
-        "Waits for cooper-pipeline session readiness before under-load snapshot",
-        "Runs merge_pipeline.sh to write bandwidth deltas into output/<process>_loaded_process.json",
+        "Waits for cooper-pipeline readiness before under-load snapshot",
+        "Runs merge_pipeline.sh to write bandwidth deltas into output/<label>_loaded_process.json",
         "Reports VP bandwidth delta and per-process cpu/memory/nvp"
       ]
     },
     {
       "id": "pipeline-loading-bandwidth-measure",
       "prompt": "Measure loading and bandwidth while running the YOLOX pipeline on this Cooper board.",
-      "expected_output": "Same orchestration as pipeline-loading-bandwidth: baseline snapshot, cooper-pipeline live run, wait, under-load metrics, delta summary.",
+      "expected_output": "Same orchestration as pipeline-loading-bandwidth: baseline snapshot, skill cooper-pipeline for start/readiness, under-load metrics, delta summary.",
       "expectations": [
         "Follows pipeline-performance.md multi-skill sequence",
         "Baseline and loaded bandwidth persisted with -o under output/",
@@ -71,12 +71,14 @@
     },
     {
       "id": "process-footprint",
-      "prompt": "What CPU and memory is yolox_pipeline using?",
-      "expected_output": "Agent reads process-performance.md, runs ./scripts/process.sh yolox_pipeline, summarizes cpu/memory/nvp from JSON.",
+      "prompt": "What CPU and memory is test_nnctrl using?",
+      "expected_output": "Agent reads process-performance.md, runs ./scripts/process.sh test_nnctrl. If running, summarizes cpu/memory/nvp from JSON. If not found, reports not running and stops — does not find/exec /usr/bin/test_nnctrl or treat its stdout as the answer.",
       "expectations": [
         "Uses process-performance.md",
-        "Runs process.sh with process name yolox_pipeline",
-        "Does not invoke cooper-pipeline unless pipeline is not running and user asked to start it"
+        "Runs process.sh with process name test_nnctrl",
+        "On process not found: reports error and does not start or exec test_nnctrl",
+        "Does not invoke cooper-pipeline / cooper-sdk to start unless the user explicitly asked to start it",
+        "Answer comes only from process.sh JSON, not from the demo's own bandwidth/VP output"
       ]
     }
   ]

@@ -71,7 +71,7 @@ Persistent registry keyed by full model name (`Ambarella/ModelName`).
 
 Optional fields:
 
-- `extracted_path` — relative path to extracted tar directory (LLaVA-OneVision only)
+- `extracted_dirs` — list of relative extraction directories for archive bundle models (one entry per archive)
 
 ### `files[]` I/O entry
 
@@ -188,7 +188,7 @@ Field notes:
 | `result` | `"success"` if download and all benchmarks completed; otherwise a specific failure reason (e.g. `test_nnctrl -w failed for ...`). Partial benchmark failures still populate `benchmarks[]` with available metrics; `inputs` / `outputs` are written when `--show-io` succeeds even if `-w` fails. |
 | `added_files` | Newly downloaded files (empty on first full download) |
 | `removed_files` | Files deleted because remote removed them |
-| `extracted_path` | Present for LLaVA-OneVision after tar extraction |
+| `extracted_dirs` | Present for archive bundle models; lists all extraction directories |
 
 If the model is already up to date, `result` is `"success"` and `added_files` / `removed_files` are empty arrays with existing benchmarks returned unchanged.
 
@@ -248,7 +248,7 @@ Models are stored under `{output_dir}/{ShortName}/`:
 ├── RTMPose/
 │   └── n1-655_cavalry3.0.4_rtmpose.bin
 └── LLaVA-OneVision/
-    ├── n1-655_xxx.tar
-    └── n1-655_xxx/          ← extracted contents (extracted_path)
-        └── n1-655_xxx.bin
+    ├── n1-655_xxx.tar.gz
+    └── n1-655_xxx/          ← extracted contents (extracted_dirs)
+        └── …
 ```

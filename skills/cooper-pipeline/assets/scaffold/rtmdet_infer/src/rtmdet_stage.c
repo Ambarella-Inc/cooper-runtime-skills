@@ -142,8 +142,8 @@ int rtmdet_stage_init(rtmdet_stage_t *ctx, const char *model_path, const char *l
 	int rval = EA_SUCCESS;
 	lua_State *L = NULL;
 	int enable_log = 0;
-	float score_thr = 0.3f;
-	float iou_thr = 0.65f;
+	float score_thr = 0.5f;
+	float iou_thr = 0.5f;
 	int nms_pre = 5000;
 	int max_per_img = 100;
 	int num_classes = 80;

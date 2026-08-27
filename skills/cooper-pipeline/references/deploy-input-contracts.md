@@ -21,13 +21,15 @@ how to produce them.
 | RTSP override | `--rtsp-url URL` |
 | RTSP host rewrite | `--rtsp-host HOST` (default `127.0.0.1`) |
 | Model override | `--yolox-model`, `--rtmpose-model`, … |
+| Disable topology reuse | `--no-reuse` (force Start every node) |
+| Force image publisher URL | `--image-publisher-url URL` (escape hatch; skips NodeKey digest) |
 
 **Deploy example (Agent):**
 
 ```bash
 VS_JSON=/tmp/cooper-video-stream-20260624T205117.json   # cooper-video-stream stdout Wrote
 MG_DIR=/home/user/model_garden_models                    # must match model-garden .output_dir or Output dir: line
-SKILL=/path/to/cooper-pipeline
+SKILL=/path/to/cooper-pipeline   # ONLY from skill_view("cooper-pipeline"); not a temp/ copy
 WS=~/cooper_pipelines
 
 "$SKILL/scripts/deploy_pipeline.sh" \
@@ -38,8 +40,11 @@ WS=~/cooper_pipelines
   --model-garden-dir "$MG_DIR"
 ```
 
-Pipeline derives **RTSP URL** (stream B / `/stream2`) and **`.bin` paths** from those JSON
-files — Agent passes absolute paths only; no stream id or filename selection.
+**Prohibited:** inventing RTSP (e.g. `rtsp://127.0.0.1:8554/live`), searching `$HOME` for a
+skill copy, or treating `execute_code` success as deploy success when the script exited non-zero.
+
+Pipeline derives **RTSP URL** (`role: "inference"`, typically `/stream2`) and **`.bin` paths**
+from those JSON files — Agent passes absolute paths only; no stream id or filename selection.
 
 ### Model-garden dir resolution (Agent — before deploy)
 
@@ -62,18 +67,17 @@ Upstream contract: ambarella-model-garden [output-dir-contract.md](../../ambarel
 
 | Field | When | Purpose |
 |-------|------|---------|
-| `rtsp_preview.streams[]` | `action: start` | Prefer entry with `stream: "B"` or `path: "/stream2"` → `urls.localhost` |
-| `rtsp_preview.urls` | single-stream start | `localhost` or `end0` URL |
-| `video_info.analysis_canvases[0].resolution` | `action: show_video_info` | Match VCA canvas to preview |
-| `video_info.preview_streams[]` | query | Match resolution; else prefer `id: 2` (720p / stream2) |
-| `video_info.stream_active` | query | Must be true to derive URL |
+| `rtsp_preview.streams[]` | `action: start` | Prefer `role: "inference"`; compat `stream: "B"` / `path: "/stream2"` → first of `streams[].urls.localhost`, `end0`, `enP1p1s0` |
+| `video_info.stream_*` with `role: "inference"` | query / start without usable preview | Take `urls` (fall back to `stream_b`); synthesize path if streaming without urls |
+| `video_info.stream_active` | query | Must be true to derive URL from `video_info` |
+| `video_info.preview_streams[]` | legacy | Prefer `role: "inference"`, else `id: 2`, else last entry |
 
 ### RTSP selection rule (inference / image_publisher)
 
-1. **Start JSON:** use RTSP preview for **stream B** (`/stream2`).
-2. **Query JSON:** match VCA canvas resolution to a preview stream; if no exact match
-   (e.g. canvas `720x480`, preview `1280x720`), use preview **`id: 2`**.
-3. Rewrite `localhost` → `127.0.0.1` when `--rtsp-host` is `127.0.0.1`.
+1. **Start JSON:** from `rtsp_preview.streams[]`, prefer **`role: "inference"`** (compat: Stream B / `/stream2`).
+2. **Query / no preview:** from `video_info`, use the stream with **`role: "inference"`** (`urls`, else synthesized path); legacy `preview_streams` as last resort.
+3. Pick the first available URL key: `localhost`, then `end0`, then `enP1p1s0`.
+4. Rewrite `localhost` → `127.0.0.1` when `--rtsp-host` is `127.0.0.1`.
 
 ## ambarella-model-garden `local.json`
 

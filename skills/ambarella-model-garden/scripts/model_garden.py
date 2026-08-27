@@ -37,7 +37,6 @@ HF_UNREACHABLE_MSG = "Cannot reach HuggingFace on official site or mirror"
 HF_UNREACHABLE_CACHE_WARNING = f"{HF_UNREACHABLE_MSG}; using cached remote.json"
 HF_UNREACHABLE_NO_CACHE = f"{HF_UNREACHABLE_MSG}; no cached remote.json available"
 
-LLAVA_MODEL = "LLaVA-OneVision"
 LONGCLIP_MODEL = "LongCLIP"
 LONGCLIP_AUX_FILES = (
     "longclip_base_patch16_token_embedding_weight.bin",
@@ -198,6 +197,14 @@ def normalize_chipset(chipset: str) -> str:
     return chipset.replace("_", "-")
 
 
+def archive_stem(filename: str) -> str:
+    if filename.endswith(".tar.gz"):
+        return filename[:-7]
+    if filename.endswith(".tar"):
+        return filename[:-4]
+    raise ValueError(f"Not an archive filename: {filename}")
+
+
 def build_query_result_field(
     catalog_warning: str | None,
     *,
@@ -216,13 +223,18 @@ class FileSelector:
     def __init__(self, chipset: str) -> None:
         self.chipset = normalize_chipset(chipset)
         self.bin_pattern = f"{self.chipset}_*.bin"
+        self.tar_gz_pattern = f"{self.chipset}_*.tar.gz"
         self.tar_pattern = f"{self.chipset}_*.tar"
 
     def matches_chipset_bin(self, filename: str) -> bool:
         return fnmatch.fnmatch(filename, self.bin_pattern)
 
-    def matches_chipset_tar(self, filename: str) -> bool:
-        return fnmatch.fnmatch(filename, self.tar_pattern)
+    def is_chipset_archive(self, filename: str) -> bool:
+        if filename.endswith(".tar.gz"):
+            return fnmatch.fnmatch(filename, self.tar_gz_pattern)
+        if filename.endswith(".tar"):
+            return fnmatch.fnmatch(filename, self.tar_pattern)
+        return False
 
     def is_longclip_aux(self, filename: str) -> bool:
         return filename in LONGCLIP_AUX_FILES
@@ -235,12 +247,11 @@ class FileSelector:
         names = [getattr(s, "rfilename", None) or getattr(s, "path", "") for s in siblings]
         names = [n for n in names if n]
 
-        if short == LLAVA_MODEL:
-            return sorted(n for n in names if self.matches_chipset_tar(n))
-
         selected: list[str] = []
         for name in names:
             if self.matches_chipset_bin(name):
+                selected.append(name)
+            elif self.is_chipset_archive(name):
                 selected.append(name)
             elif short == LONGCLIP_MODEL and self.is_longclip_aux(name):
                 selected.append(name)
@@ -452,18 +463,56 @@ class BenchmarkRunner:
         return metrics, None
 
 
-def extract_llava_tar(tar_path: Path, status: RunStatus) -> Path:
-    tar_dir = Path(str(tar_path)[:-4])
-    if tar_dir.is_dir():
-        shutil.rmtree(tar_dir)
-    tar_dir.mkdir(parents=True, exist_ok=True)
-    log(f"Extracting {tar_path} to {tar_dir}")
+def extract_archive(archive_path: Path, status: RunStatus) -> Path:
+    extract_dir = archive_path.parent / archive_stem(archive_path.name)
+    if extract_dir.is_dir():
+        shutil.rmtree(extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    log(f"Extracting {archive_path} to {extract_dir}")
     try:
-        subprocess.run(["tar", "-xf", str(tar_path), "-C", str(tar_dir)], check=True)
+        subprocess.run(["tar", "-xf", str(archive_path), "-C", str(extract_dir)], check=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-        status.error(f"Failed to extract {tar_path}: {exc}")
+        status.error(f"Failed to extract {archive_path}: {exc}")
         raise
-    return tar_dir
+    return extract_dir
+
+
+def compute_extracted_dirs(
+    files: list[dict[str, Any]],
+    model_name: str,
+    selector: FileSelector,
+) -> list[str]:
+    dirs: list[str] = []
+    for file_entry in files:
+        repo_path = repo_path_from_local(file_entry["path"], model_name)
+        if not selector.is_chipset_archive(repo_path):
+            continue
+        local_rel = file_entry["path"]
+        extract_rel = Path(local_rel).with_name(archive_stem(Path(local_rel).name)).as_posix()
+        dirs.append(extract_rel)
+    return sorted(set(dirs))
+
+
+def extract_metadata_from_entry(entry: dict[str, Any] | None) -> dict[str, Any]:
+    if not entry:
+        return {}
+    meta: dict[str, Any] = {}
+    if "extracted_dirs" in entry:
+        meta["extracted_dirs"] = entry["extracted_dirs"]
+    return meta
+
+
+def apply_extract_metadata(
+    entry: dict[str, Any],
+    files: list[dict[str, Any]],
+    model_name: str,
+    selector: FileSelector,
+) -> None:
+    entry.pop("extracted_path", None)
+    entry.pop("extracted_dirs", None)
+    dirs = compute_extracted_dirs(files, model_name, selector)
+    if dirs:
+        entry["extracted_dirs"] = dirs
 
 
 def find_testable_bins(root: Path, selector: FileSelector) -> list[Path]:
@@ -556,9 +605,8 @@ def build_offline_query_result(
         "latest": False,
         "files": build_query_files(local_entry is not None, local_entry, None),
         "benchmarks": build_benchmarks(local_entry) if local_entry else [],
+        **extract_metadata_from_entry(local_entry),
     }
-    if local_entry and "extracted_path" in local_entry:
-        entry["extracted_path"] = local_entry["extracted_path"]
     return entry
 
 
@@ -575,9 +623,8 @@ def build_offline_sync_result(
         "benchmarks": build_benchmarks(local_entry) if local_entry else [],
         "added_files": [],
         "removed_files": [],
+        **extract_metadata_from_entry(local_entry),
     }
-    if local_entry and "extracted_path" in local_entry:
-        entry["extracted_path"] = local_entry["extracted_path"]
     return entry
 
 
@@ -611,10 +658,10 @@ def remove_local_files(
     removed_repo_paths: set[str],
     local_entry: dict[str, Any],
     output_dir: Path,
+    selector: FileSelector,
     status: RunStatus,
 ) -> list[dict[str, str]]:
     removed_records: list[dict[str, str]] = []
-    short = short_model_name(model_name)
 
     for file_entry in local_entry.get("files", []):
         local_rel = file_entry["path"]
@@ -628,8 +675,10 @@ def remove_local_files(
                 abs_path.unlink()
                 log(f"Removed local file {abs_path}")
 
-            if short == LLAVA_MODEL and repo_path.endswith(".tar"):
-                extract_dir = output_dir / Path(local_rel).with_suffix("")
+            if selector.is_chipset_archive(repo_path):
+                extract_dir = output_dir / Path(local_rel).with_name(
+                    archive_stem(Path(local_rel).name)
+                )
                 if extract_dir.is_dir():
                     shutil.rmtree(extract_dir)
                     log(f"Removed extracted directory {extract_dir}")
@@ -644,7 +693,7 @@ def remove_local_files(
 
 def run_model_benchmarks(
     model_name: str,
-    extracted_path: str | None,
+    final_files: list[dict[str, Any]],
     local_registry: LocalRegistry,
     selector: FileSelector,
     output_dir: Path,
@@ -655,14 +704,17 @@ def run_model_benchmarks(
     io_by_path: dict[str, dict[str, list[dict[str, str]]]] = {}
     failures: list[str] = []
     model_dir = local_registry.model_dir(model_name)
-    short = short_model_name(model_name)
 
-    if short == LLAVA_MODEL and extracted_path:
-        search_root = output_dir / extracted_path
-    else:
-        search_root = model_dir
-
+    has_archives = any(
+        selector.is_chipset_archive(repo_path_from_local(f["path"], model_name))
+        for f in final_files
+    )
+    search_root = model_dir
     testable_bins = find_testable_bins(search_root, selector)
+
+    if has_archives and not testable_bins:
+        return benchmarks, io_by_path, SYNC_RESULT_SUCCESS
+
     for bin_path in testable_bins:
         rel_path = local_registry.rel_path(bin_path)
 
@@ -739,9 +791,8 @@ def query_models(
             "latest": latest,
             "files": build_query_files(downloaded, local_entry, remote_entry),
             "benchmarks": build_benchmarks(local_entry) if local_entry else [],
+            **extract_metadata_from_entry(local_entry),
         }
-        if local_entry and "extracted_path" in local_entry:
-            entry["extracted_path"] = local_entry["extracted_path"]
         results.append(entry)
 
     local_registry.save(local_data)
@@ -770,9 +821,8 @@ def query_models_unreachable(
             "latest": False,
             "files": build_result_files(local_entry) if local_entry else [],
             "benchmarks": build_benchmarks(local_entry) if local_entry else [],
+            **extract_metadata_from_entry(local_entry),
         }
-        if local_entry and "extracted_path" in local_entry:
-            entry["extracted_path"] = local_entry["extracted_path"]
         results.append(entry)
     save_json(output_dir / QUERY_RESULT_JSON, results)
     log(f"Wrote query results to {output_dir / QUERY_RESULT_JSON}")
@@ -784,14 +834,13 @@ def download_model_files(
     remote_entry: dict[str, Any],
     endpoint: str,
     local_registry: LocalRegistry,
+    selector: FileSelector,
     status: RunStatus,
     repo_paths: set[str] | None = None,
-) -> tuple[list[dict[str, str]], str | None]:
+) -> list[dict[str, str]]:
     model_dir = local_registry.model_dir(model_name)
     model_dir.mkdir(parents=True, exist_ok=True)
     downloaded_files: list[dict[str, str]] = []
-    extracted_path: str | None = None
-    short = short_model_name(model_name)
 
     file_entries = remote_entry["files"]
     if repo_paths is not None:
@@ -815,11 +864,10 @@ def download_model_files(
             }
         )
 
-        if short == LLAVA_MODEL and repo_path.endswith(".tar"):
-            extract_dir = extract_llava_tar(local_path, status)
-            extracted_path = local_registry.rel_path(extract_dir)
+        if selector.is_chipset_archive(repo_path):
+            extract_archive(local_path, status)
 
-    return downloaded_files, extracted_path
+    return downloaded_files
 
 
 def sync_models(
@@ -868,11 +916,7 @@ def sync_models(
                     "benchmarks": build_benchmarks(local_entry),
                     "added_files": [],
                     "removed_files": [],
-                    **(
-                        {"extracted_path": local_entry["extracted_path"]}
-                        if "extracted_path" in local_entry
-                        else {}
-                    ),
+                    **extract_metadata_from_entry(local_entry),
                 }
             )
             continue
@@ -895,11 +939,7 @@ def sync_models(
                     "benchmarks": build_benchmarks(updated_entry),
                     "added_files": [],
                     "removed_files": [],
-                    **(
-                        {"extracted_path": updated_entry["extracted_path"]}
-                        if "extracted_path" in updated_entry
-                        else {}
-                    ),
+                    **extract_metadata_from_entry(updated_entry),
                 }
             )
             log(f"Updated metadata for {model_name} (no file changes).")
@@ -908,16 +948,17 @@ def sync_models(
         removed_files: list[dict[str, str]] = []
         if local_entry and removed_repo:
             removed_files = remove_local_files(
-                model_name, removed_repo, local_entry, output_dir, status
+                model_name, removed_repo, local_entry, output_dir, selector, status
             )
 
         try:
             download_paths = added_repo if local_entry is not None else None
-            added_file_entries, extracted_path = download_model_files(
+            added_file_entries = download_model_files(
                 model_name,
                 remote_entry,
                 endpoint,
                 local_registry,
+                selector,
                 status,
                 repo_paths=download_paths,
             )
@@ -944,18 +985,9 @@ def sync_models(
                     final_files.append(file_entry)
         final_files.extend(added_file_entries)
 
-        short = short_model_name(model_name)
-        if short == LLAVA_MODEL:
-            tar_removed = any(repo_path.endswith(".tar") for repo_path in removed_repo)
-            tar_added = any(repo_path.endswith(".tar") for repo_path in added_repo)
-            if tar_removed:
-                extracted_path = None
-            elif not tar_added and local_entry and "extracted_path" in local_entry:
-                extracted_path = local_entry["extracted_path"]
-
         benchmarks, io_by_path, sync_result = run_model_benchmarks(
             model_name,
-            extracted_path,
+            final_files,
             local_registry,
             selector,
             output_dir,
@@ -970,8 +1002,7 @@ def sync_models(
             "files": final_files,
             "benchmarks": benchmarks,
         }
-        if extracted_path:
-            new_entry["extracted_path"] = extracted_path
+        apply_extract_metadata(new_entry, final_files, model_name, selector)
 
         local_data[model_name] = new_entry
 
@@ -988,9 +1019,8 @@ def sync_models(
                 else build_result_files({"files": added_file_entries})
             ),
             "removed_files": removed_files,
+            **extract_metadata_from_entry(new_entry),
         }
-        if extracted_path:
-            result_entry["extracted_path"] = extracted_path
         results.append(result_entry)
         if sync_result == SYNC_RESULT_SUCCESS:
             log(f"Synced {model_name} successfully.")

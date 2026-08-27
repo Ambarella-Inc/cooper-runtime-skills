@@ -24,7 +24,7 @@ Collect hardware and system information from a Cooper device and print **standar
 
 - Execute on a **Cooper device** (Ambarella BSP with `/proc/ambarella/`).
 - Requires **bash** (`run.sh` uses `set -euo pipefail`).
-- Typical dependencies: `lscpu` or `/proc/cpuinfo`, `nproc`, `cavalry_top`, `ip`, `mount`, `df`, `/proc/ambarella/clock`, `/proc/ambarella/cavalry_cma`.
+- Typical dependencies: `lscpu` or `/proc/cpuinfo`, `nproc`, `cavalry_top`, `ip`, `mount`, `df`, `/proc/ambarella/clock`, `/proc/ambarella/cma`, `/proc/ambarella/cavalry_cma`, `iw`, `iwconfig`.
 - Arch/BSP resolution: `scripts/cooper_env.sh` (env → `/etc/profile.d/ambarella_cooper_env.sh` → `/etc/ambarella.conf`).
 - Optional: `jq` (cleaner `--get` for nested objects).
 - Run system reports from `cooper-system/scripts/`.
@@ -93,8 +93,8 @@ Do **not** guess chipset when all sources are empty.
 
 | Field | Content |
 |-------|---------|
-| `cpu` | Model, core count, Cortex clock from `/proc/ambarella/clock` |
-| `dram` | Size, bandwidth hint, DDR frequency (`fequency` key in JSON—historical typo) |
+| `cpu` | Model, per-cluster core count, cluster count, total cores (`cores` × `clusters`), Cortex clock from `/proc/ambarella/clock` |
+| `dram` | Total DRAM (`os` + `dsp` + `cavalry`), per-pool breakdown, bandwidth hint, DDR frequency (`fequency` key—historical typo) |
 | `disk` | Array of mounted ext/btrfs filesystems with size/usage |
 | `vp` | Cavalry memory summary plus per-device rows from `cavalry_top` |
 | `network` | Up interfaces (non-lo): type, speed, IP |
@@ -150,19 +150,31 @@ Hardware chip and EVK board:
 - Full report includes top-level objects: `cpu`, `dram`, `disk`, `vp`, `network`, `os`, `sdk_version`, `username`, `hardware`.
 - `--get <field>` (except `system`) wraps the section: `{"cpu": { ... }}`, `{"network": [ ... ]}`, etc.
 - Known quirk: DRAM frequency is emitted under `"fequency"` (typo preserved for compatibility).
+- DRAM `size` is the sum of OS (`/proc/meminfo` MemTotal), DSP (`/proc/ambarella/cma` region totals), and Cavalry (`/proc/ambarella/cavalry_cma` total size).
+- CPU `clusters` resolution order: (1) `1 +` sibling files under `/proc/ambarella/cluster/`; (2) known count for `AMBARELLA_ARCH` via `cooper_env.sh` (`n1_655` → 2); (3) default **1** when neither proc nor arch is available — then `cores_total` equals `cores` (OS-visible cores only).
 
 Example fragment:
 
 ```json
 {
   "cpu": {
-    "arch": "Cortex-A53",
+    "arch": "Cortex-A78AE",
     "cores": 4,
-    "frequency": "1200.0MHz"
+    "clusters": 2,
+    "cores_total": 8,
+    "frequency": "1800.0MHz"
   },
   "hardware": {
     "chip": "cv75",
     "evk": "cv75_ptpd"
+  },
+  "dram": {
+    "size": "28.3GB",
+    "os": "11.3GB",
+    "dsp": "2.0GB",
+    "cavalry": "15.0GB",
+    "bandwidth": "xxx MB/s",
+    "fequency": "2400.0MHz"
   }
 }
 ```

@@ -6,83 +6,84 @@ Measure a pipeline's **loading** (cpu usage, vp usage, memory usage) and **VP ba
 
 Depends on collectors in [system-performance.md](system-performance.md) and [process-performance.md](process-performance.md).
 
-**Build and start the pipeline via [cooper-pipeline](../../cooper-pipeline/SKILL.md)** — never generate or run `{name}_pipeline` from this skill.
+**Pipeline lifecycle and identity only via skill name `cooper-pipeline`** (`skill_view("cooper-pipeline")` and follow that skill): deploy/start/stop/status, recipe/pipeline-id, and which process names to measure. Never invent names, RTSP, or node binaries here; never call cooper-pipeline scripts or scaffolds from this skill.
 
-→ Follow the multi-skill sequence below (baseline → cooper-pipeline start → wait → under load → compare).
+→ Follow the multi-skill sequence below (resolve → baseline → cooper-pipeline → wait → under load → compare).
 
-## Process name
+## Resolve label and process names
 
-Match the cooper-pipeline install binary basename (without path):
+Before collecting, invoke **`cooper-pipeline`** and ask it for:
 
-| Pipeline / model | Process name (`<process>`) |
-|------------------|----------------------------|
-| YOLOX | `yolox_pipeline` |
-| YOLOX → RTMPose | project binary from cooper-pipeline (e.g. under `YOLOX_RTMPose/install/bin/`) |
-| Other | `{model_key}_pipeline` per [cooper-pipeline overview](../../cooper-pipeline/references/overview.md) |
+| Placeholder | Obtain from cooper-pipeline |
+|-------------|-----------------------------|
+| **`<label>`** | Recipe id and/or pipeline-id used for this run (filename stem for bandwidth / merge outputs) |
+| **`<process>`** | Process name(s) to pass to `process.sh` for the inference node(s) under test |
 
-Use that name for `./scripts/process.sh <process>` and output filenames.
+Do **not** hard-code or guess binary/comm names in this skill. If the recipe has multiple inference nodes, get the full list from **cooper-pipeline** and measure each. Publisher / viewer processes only if the user asks.
 
 ## Multi-skill orchestration
 
 ```text
-cooper-performance (baseline)
+cooper-pipeline (resolve <label> + <process> list)
         ↓
-cooper-pipeline (build + run_live.sh or user-run script)
+cooper-performance (baseline VP bandwidth)
         ↓
-cooper-pipeline (wait: session pid alive)
+cooper-pipeline (stop if needed → deploy/start)
+        ↓
+cooper-pipeline (wait until ready)
         ↓
 cooper-performance (under load + delta)
         ↓
 cooper-performance (summarize vs baseline)
 ```
 
+### Phase 0 — Resolve via cooper-pipeline
+
+Invoke **`cooper-pipeline`** to identify the target recipe / pipeline-id (`<label>`) and the process name(s) (`<process>`) for later `process.sh` calls.
+
 ### Phase 1 — Baseline (before pipeline start)
 
-**Precondition:** target `<process>` is **not** running. If it is, stop via cooper-pipeline `scripts/stop_previous_session.sh` first.
+**Precondition:** target inference process(es) are **not** running (idle VP snapshot). If a prior pipeline is up and the user wants a clean delta, invoke **`cooper-pipeline`** to stop it — do not run stop scripts from this skill.
 
 From `cooper-performance/`:
 
 ```bash
 mkdir -p output
-./scripts/run.sh --get bandwidth -o output/<process>_baseline_bw.json
+./scripts/run.sh --get bandwidth -o output/<label>_baseline_bw.json
 ```
 
 Record for later delta:
 
 - `bandwidth.vp.bandwidth`, `bandwidth.vp.usage`
 
-### Phase 2 — Build and start (cooper-pipeline)
+### Phase 2 — Deploy and start
 
-Switch to **[cooper-pipeline](../../cooper-pipeline/SKILL.md)**:
-
-Do **not** capture under-load metrics until phase 3 passes.
+Invoke skill **`cooper-pipeline`** to deploy/start the requested recipe (that skill owns prerequisites, workspace, and deploy). Do **not** capture under-load metrics until phase 3 passes. Do not start nodes from cooper-performance.
 
 ### Phase 3 — Wait until the pipeline is up
 
-Readiness is owned by cooper-pipeline; poll until **all** pass:
+Readiness is owned by **`cooper-pipeline`**: follow that skill until it reports the pipeline is up.
 
-1. **Session file** — `${COOPER_PIPELINE_SKILL}/.pipeline_live_session` exists with `"pid"`.
-2. **Process alive** — `kill -0 <pid>` succeeds.
-3. **Startup complete** — log `${COOPER_PIPELINE_SKILL}/.pipeline_live.log` contains `[pipeline] config:` (see cooper-pipeline [params.md](../../cooper-pipeline/references/params.md)), **or** user confirms OSD on preview stream.
+Poll only through **cooper-pipeline** — do not poke session files or logs from this skill. If cooper-pipeline reports failure, stop — do not proceed to phase 4.
 
-Poll every 2–5 s; typical startup is tens of seconds. If `kill -0` fails, tail the log and stop — do not proceed to phase 4.
-
-When the agent did not start the pipeline (user-run script), wait until the user confirms the same readiness signals.
+When the agent did not start the pipeline (user already running), wait until **cooper-pipeline** confirms readiness.
 
 **Stabilize:** after readiness, wait **30–60 s** so VP bandwidth and CPU samples reflect steady inference (not one-time model load spikes only).
 
 ### Phase 4 — Under load
 
-From `cooper-performance/`:
+From `cooper-performance/`, using names from phase 0:
 
 ```bash
-./scripts/run.sh --get bandwidth -o output/<process>_loaded_bw.json
-./scripts/process.sh <process> -o output/<process>_loaded_process.json
+./scripts/run.sh --get bandwidth -o output/<label>_loaded_bw.json
+./scripts/process.sh <process> -o output/<label>_loaded_process.json
 ```
+
+If cooper-pipeline returned multiple process names, run `process.sh` once per name (separate `-o` files). Merge bandwidth into the **primary** inference process JSON that cooper-pipeline identifies.
 
 ### Phase 5 — Compute deltas and merge
 
-**VP bandwidth:**
+**VP bandwidth** (system-wide; attributed to the pipeline run):
 
 | Metric | Formula |
 |--------|---------|
@@ -92,20 +93,20 @@ From `cooper-performance/`:
 From `cooper-performance/` — **do not hand-merge JSON**; run:
 
 ```bash
-./scripts/merge_pipeline.sh <process>
+./scripts/merge_pipeline.sh <label>
 ```
 
-Reads `output/<process>_baseline_bw.json`, `output/<process>_loaded_bw.json`, and `output/<process>_loaded_process.json`; writes merged result back to `output/<process>_loaded_process.json` (includes `bandwidth.used` / `bandwidth.usage` deltas).
+Expects `output/<label>_baseline_bw.json`, `output/<label>_loaded_bw.json`, and `output/<label>_loaded_process.json`; writes merged result back to `output/<label>_loaded_process.json` (adds `bandwidth.used` / `bandwidth.usage` deltas).
 
 ### Phase 6 — Summarize for the user
 
-When summarizing for the user, prefer tables or bullet lists parsed from this JSON `output/<process>_loaded_process.json`.
+Prefer tables or bullets from `output/<label>_loaded_process.json` (and any extra per-node process JSONs). Include `<label>`, VP bandwidth **delta**, and per-process cpu / memory / nvp.
 
-### Output format — `output/<process>_loaded_process.json`
+### Output format — `output/<label>_loaded_process.json`
 
 ```json
 {
-  "process": "yolox_pipeline",
+  "process": "<process>",
   "pid": "1234",
   "cpu": { "usage": "12.3%" },
   "memory": { "used": "256MB", "usage": "0.5000" },

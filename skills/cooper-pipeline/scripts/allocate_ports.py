@@ -16,9 +16,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Allocate REST ports for pipeline state")
     parser.add_argument(
         "--state",
+        required=True,
         help=f"Path to {STATE_FILENAME}",
     )
-    parser.add_argument("--manifest", help=argparse.SUPPRESS)
     parser.add_argument(
         "--output",
         help="Output deploy.env JSON (default: next to state file)",
@@ -26,25 +26,20 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host for URL generation")
     args = parser.parse_args()
 
-    if args.manifest:
-        raise SystemExit(
-            "Manifest-based deploy is removed. Use init_pipeline.sh + deploy_pipeline.sh "
-            f"with --state {STATE_FILENAME} instead."
-        )
-
-    if not args.state:
-        parser.error("--state is required")
-
     st_path = Path(args.state).expanduser().resolve()
     state = load_state(st_path)
     deploy = allocate_ports(state, host=args.host)
     out = Path(args.output) if args.output else st_path.parent / "deploy.env"
+    out = out.expanduser().resolve()
     out.write_text(
-        __import__("json").dumps(deploy, indent=2) + "\n",
+        __import__("json").dumps(
+            {k: v for k, v in deploy.items() if not str(k).startswith("_")}, indent=2
+        )
+        + "\n",
         encoding="utf-8",
     )
     print(f"Wrote {out}")
-    for nid, url in deploy["urls"].items():
+    for nid, url in (deploy.get("urls") or {}).items():
         print(f"  {nid}: {url}")
 
 

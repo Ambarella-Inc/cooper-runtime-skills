@@ -30,9 +30,10 @@ echo -e "\n### test_encode --idle --nopreview --no-vout-reset \n"
 test_encode --idle --nopreview --no-vout-reset
 check_fg_proc_rval "test_encode --idle --nopreview --no-vout-reset" && sleep 1
 
-killall -15 test_aaa_service
-killall -15 rtsp_server
+killall -15 test_aaa_service 2>/dev/null || true
+killall -15 rtsp_server 2>/dev/null || true
 
+exit 0
 
 #end
 

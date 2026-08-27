@@ -5,17 +5,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <getopt.h>
 #include <regex>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <unistd.h>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "httplib.h"
+#include "infer_stats.h"
+#include "jpeg_to_tensor.h"
 
 extern "C" {
 #include "rtmpose.h"
@@ -49,12 +53,18 @@ struct UpstreamDet {
 
 struct LatestResult {
 	std::mutex mu;
+	std::condition_variable cv;
 	std::string json;
 	bool ready = false;
+	uint64_t publish_seq = 0;
 };
+
+static constexpr int LONG_POLL_TIMEOUT_SEC = 10;
+static constexpr int CLIENT_READ_TIMEOUT_SEC = 15;
 
 static std::atomic<bool> g_stop{false};
 static LatestResult g_result;
+static InferStats g_stats;
 static std::string g_pidfile_path;
 
 static void remove_pidfile(void)
@@ -287,11 +297,9 @@ static std::string build_pose_json(int64_t timestamp_ms, int frame_w, int frame_
 static int run_pose_on_jpeg(rtmpose_t *rtmpose, const std::string &jpeg,
 	const std::vector<UpstreamDet> &upstream, int frame_w, int frame_h, float threshold,
 	std::vector<rtmpose_bbox_keypoint_t> *poses, std::vector<size_t> *pose_det_index,
-	float *vp_time_us_out)
+	float *vp_time_us_out, float *jpeg_to_tensor_us_out)
 {
 	int rval = EA_SUCCESS;
-	char tmpl[] = "/tmp/cooper_rtmpose_XXXXXX.jpg";
-	int fd = mkstemps(tmpl, 4);
 	ea_tensor_t *decoded = NULL;
 	ea_tensor_t *crop = NULL;
 	float vp_time_us = 0.f;
@@ -301,18 +309,19 @@ static int run_pose_on_jpeg(rtmpose_t *rtmpose, const std::string &jpeg,
 	if (vp_time_us_out != NULL) {
 		*vp_time_us_out = 0.f;
 	}
+	if (jpeg_to_tensor_us_out != NULL) {
+		*jpeg_to_tensor_us_out = 0.f;
+	}
 
 	do {
-		EA_R_ASSERT(fd >= 0);
-		if (write(fd, jpeg.data(), jpeg.size()) != (ssize_t)jpeg.size()) {
-			rval = EA_FAIL;
-			break;
+		const auto decode_start = std::chrono::steady_clock::now();
+		decoded = cooper_jpeg_bytes_to_bgr_tensor(
+			reinterpret_cast<const uint8_t *>(jpeg.data()), jpeg.size());
+		const float jpeg_to_tensor_us = std::chrono::duration<float, std::micro>(
+			std::chrono::steady_clock::now() - decode_start).count();
+		if (jpeg_to_tensor_us_out != NULL) {
+			*jpeg_to_tensor_us_out = jpeg_to_tensor_us;
 		}
-		close(fd);
-		fd = -1;
-
-		decoded = ea_tensor_new_from_jpeg(tmpl);
-		unlink(tmpl);
 		EA_R_ASSERT(decoded != NULL);
 
 		if (frame_w <= 0) {
@@ -372,10 +381,6 @@ static int run_pose_on_jpeg(rtmpose_t *rtmpose, const std::string &jpeg,
 		*vp_time_us_out = vp_time_us;
 	}
 
-	if (fd >= 0) {
-		close(fd);
-		unlink(tmpl);
-	}
 	if (crop != NULL) {
 		ea_tensor_free(crop);
 	}
@@ -385,20 +390,71 @@ static int run_pose_on_jpeg(rtmpose_t *rtmpose, const std::string &jpeg,
 	return rval;
 }
 
+static bool parse_publish_seq_header(const httplib::Response &res, uint64_t *seq_out)
+{
+	if (seq_out == NULL || !res.has_header("X-Publish-Seq")) {
+		return false;
+	}
+	char *end = NULL;
+	unsigned long long seq = std::strtoull(
+		res.get_header_value("X-Publish-Seq").c_str(), &end, 10);
+	if (end == NULL || *end != '\0' || seq == 0) {
+		return false;
+	}
+	*seq_out = (uint64_t)seq;
+	return true;
+}
+
+static uint64_t parse_since_seq_param(const httplib::Request &req)
+{
+	if (!req.has_param("since_seq")) {
+		return 0;
+	}
+	const std::string &v = req.get_param_value("since_seq");
+	if (v.empty()) {
+		return 0;
+	}
+	char *end = NULL;
+	unsigned long long n = std::strtoull(v.c_str(), &end, 10);
+	if (end == NULL || *end != '\0') {
+		return 0;
+	}
+	return (uint64_t)n;
+}
+
 static void inference_loop(const AppConfig &cfg, rtmpose_t *rtmpose)
 {
 	httplib::Client inf_client(cfg.upstream_inference_url.c_str());
 	httplib::Client img_client(cfg.upstream_images_url.c_str());
 	inf_client.set_connection_timeout(2, 0);
-	inf_client.set_read_timeout(5, 0);
+	inf_client.set_read_timeout(CLIENT_READ_TIMEOUT_SEC, 0);
 	img_client.set_connection_timeout(2, 0);
 	img_client.set_read_timeout(5, 0);
 
-	int64_t last_ts = -1;
+	uint64_t last_upstream_seq = 0;
 	while (!g_stop) {
-		auto inf_res = inf_client.Get("/inference/latest");
-		if (!inf_res || inf_res->status != 200) {
+		std::string inf_path =
+			"/inference/latest?since_seq=" + std::to_string(last_upstream_seq);
+		auto inf_res = inf_client.Get(inf_path.c_str());
+		if (!inf_res) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			continue;
+		}
+		if (inf_res->status == 503) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			continue;
+		}
+		if (inf_res->status == 204) {
+			continue;
+		}
+		if (inf_res->status != 200) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			continue;
+		}
+
+		uint64_t upstream_seq = 0;
+		if (!parse_publish_seq_header(*inf_res, &upstream_seq)) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			continue;
 		}
 
@@ -408,10 +464,6 @@ static void inference_loop(const AppConfig &cfg, rtmpose_t *rtmpose)
 		std::vector<UpstreamDet> upstream;
 		if (!parse_upstream_json(inf_res->body, &ts_ms, &frame_w, &frame_h, &upstream)) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
-			continue;
-		}
-		if (ts_ms == last_ts) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			continue;
 		}
 
@@ -425,31 +477,87 @@ static void inference_loop(const AppConfig &cfg, rtmpose_t *rtmpose)
 		std::vector<rtmpose_bbox_keypoint_t> poses;
 		std::vector<size_t> pose_det_index;
 		float vp_time_us = 0.f;
+		float jpeg_to_tensor_us = 0.f;
 		if (run_pose_on_jpeg(rtmpose, img_res->body, upstream, frame_w, frame_h,
-				cfg.rtmpose_threshold, &poses, &pose_det_index, &vp_time_us) == EA_SUCCESS) {
+				cfg.rtmpose_threshold, &poses, &pose_det_index, &vp_time_us,
+				&jpeg_to_tensor_us) == EA_SUCCESS) {
 			std::string json = build_pose_json(ts_ms, frame_w, frame_h, vp_time_us, upstream,
 				poses, pose_det_index, cfg.rtmpose_threshold);
+			g_stats.on_infer(vp_time_us, jpeg_to_tensor_us);
 			{
 				std::lock_guard<std::mutex> lock(g_result.mu);
 				g_result.json = std::move(json);
+				g_result.publish_seq++;
 				g_result.ready = true;
+				g_result.cv.notify_all();
 			}
-			last_ts = ts_ms;
+			last_upstream_seq = upstream_seq;
 		} else {
 			EA_LOG_ERROR("rtmpose inference failed for timestamp_ms=%lld\n", (long long)ts_ms);
 		}
 	}
 }
 
-static std::string build_index_html(const AppConfig &cfg, const char *title)
+static std::string build_index_html(const AppConfig &cfg, const char *title,
+				    uint64_t publish_seq)
 {
-	return std::string("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>") +
-	       title + "</title></head>\n<body>\n<h1>" + title +
-	       "</h1>\n<p>node_id: " + cfg.node_id + "</p>\n<ul>\n"
-	       "  <li><a href=\"/health\">/health</a> — JSON status</li>\n"
-	       "  <li><a href=\"/inference/latest\">/inference/latest</a> — latest JSON "
-	       "(503 until first frame)</li>\n"
-	       "</ul>\n</body></html>";
+	const std::string seq_s = std::to_string(publish_seq);
+	return std::string(R"HTML(<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>)HTML") +
+	       title + R"HTML(</title>
+  <style>
+    body { margin: 0; background: #111; color: #ccc; font-family: sans-serif; padding: 12px; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    .meta { color: #999; margin-bottom: 12px; }
+    #stats { font-size: 14px; line-height: 1.6; margin-bottom: 16px; }
+    #stats dt { color: #888; display: inline; }
+    #stats dd { display: inline; margin: 0 16px 0 4px; color: #ddd; }
+    ul { padding-left: 18px; }
+    a { color: #8cf; }
+    code { color: #ddd; }
+  </style>
+</head>
+<body>
+  <h1>)HTML" +
+	       title + R"HTML(</h1>
+  <p class="meta">node_id: )HTML" + cfg.node_id +
+	       R"HTML(</p>
+  <dl id="stats">
+    <dt>Infer FPS</dt><dd id="infer-fps">—</dd>
+    <dt>CVflow</dt><dd id="cvflow">—</dd>
+  </dl>
+  <div>REST API</div>
+  <ul>
+    <li><a href="/health">/health</a> — JSON status</li>
+    <li><a href="/stats">/stats</a> — live metrics JSON</li>
+    <li><a href="/inference/latest">/inference/latest</a> — latest JSON snapshot</li>
+    <li><a href="/inference/latest?since_seq=)HTML" +
+	       seq_s + R"HTML(">/inference/latest?since_seq=)HTML" + seq_s +
+	       R"HTML(</a> — long-poll JSON</li>
+  </ul>
+  <script>
+    function formatFps(v) { return v > 0 ? v.toFixed(1) : "—"; }
+    function formatCvflow(us) {
+      if (!(us > 0)) return "—";
+      return (us / 1000.0).toFixed(3) + " ms";
+    }
+    async function refreshStats() {
+      try {
+        const r = await fetch("/stats", { cache: "no-store" });
+        if (!r.ok) return;
+        const s = await r.json();
+        document.getElementById("infer-fps").textContent = formatFps(s.infer_fps);
+        document.getElementById("cvflow").textContent = formatCvflow(s.vp_time_us);
+      } catch (e) { /* ignore */ }
+      finally { setTimeout(refreshStats, 500); }
+    }
+    refreshStats();
+  </script>
+</body>
+</html>)HTML";
 }
 
 static void run_http_server(const AppConfig &cfg)
@@ -457,7 +565,14 @@ static void run_http_server(const AppConfig &cfg)
 	httplib::Server svr;
 
 	svr.Get("/", [&](const httplib::Request &, httplib::Response &res) {
-		res.set_content(build_index_html(cfg, "RTMPose Inference"),
+		uint64_t seq = 0;
+		{
+			std::lock_guard<std::mutex> lock(g_result.mu);
+			if (g_result.ready) {
+				seq = g_result.publish_seq;
+			}
+		}
+		res.set_content(build_index_html(cfg, "RTMPose Inference", seq),
 				"text/html; charset=utf-8");
 	});
 
@@ -467,13 +582,35 @@ static void run_http_server(const AppConfig &cfg)
 			"application/json");
 	});
 
-	svr.Get("/inference/latest", [&](const httplib::Request &, httplib::Response &res) {
+	svr.Get("/stats", [&](const httplib::Request &, httplib::Response &res) {
 		std::lock_guard<std::mutex> lock(g_result.mu);
+		res.set_content(g_stats.to_json(g_result.publish_seq, g_result.ready),
+				"application/json");
+	});
+
+	svr.Get("/inference/latest", [&](const httplib::Request &req, httplib::Response &res) {
+		std::unique_lock<std::mutex> lock(g_result.mu);
 		if (!g_result.ready) {
 			res.status = 503;
 			res.set_content("No result yet", "text/plain");
 			return;
 		}
+		if (!req.has_param("since_seq")) {
+			res.set_header("X-Publish-Seq", std::to_string(g_result.publish_seq));
+			res.set_content(g_result.json, "application/json");
+			return;
+		}
+
+		const uint64_t since_seq = parse_since_seq_param(req);
+		if (g_result.publish_seq <= since_seq) {
+			g_result.cv.wait_for(lock, std::chrono::seconds(LONG_POLL_TIMEOUT_SEC),
+				[&] { return g_result.publish_seq > since_seq; });
+		}
+		if (g_result.publish_seq <= since_seq) {
+			res.status = 204;
+			return;
+		}
+		res.set_header("X-Publish-Seq", std::to_string(g_result.publish_seq));
 		res.set_content(g_result.json, "application/json");
 	});
 

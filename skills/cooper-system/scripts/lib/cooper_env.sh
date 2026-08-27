@@ -73,3 +73,14 @@ cooper_is_device() {
     arch=$(cooper_resolve_arch 2>/dev/null || true)
     [ -n "$arch" ]
 }
+
+# Known ARM cluster counts per AMBARELLA_ARCH (Cooper Pro N1-655 is dual-cluster).
+# Unknown arches default to 1 (Linux-visible cores only).
+cooper_cluster_count_for_arch() {
+    local arch="$1"
+    arch=$(printf '%s' "$arch" | tr '[:upper:]' '[:lower:]' | tr '-' '_')
+    case "$arch" in
+        n1_655) printf '%s' 2 ;;
+        *) printf '%s' 1 ;;
+    esac
+}

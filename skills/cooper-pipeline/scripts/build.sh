@@ -33,6 +33,14 @@ ROOT="$(cd "${NODE_DIR}" && pwd)"
 BUILD="${ROOT}/build"
 INSTALL="${ROOT}/install"
 
+if [[ -f "${BUILD}/CMakeCache.txt" ]]; then
+  cached_home="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "${BUILD}/CMakeCache.txt" | head -1)"
+  if [[ -n "${cached_home}" && "${cached_home}" != "${ROOT}" ]]; then
+    echo "Removing stale CMake cache in ${BUILD} (was ${cached_home})"
+    rm -rf "${BUILD}"
+  fi
+fi
+
 if [[ ! -f "${ROOT}/CMakeLists.txt" ]]; then
   echo "Missing CMakeLists.txt at ${ROOT}; run init_pipeline.sh first" >&2
   exit 1

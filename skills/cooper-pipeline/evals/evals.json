@@ -114,13 +114,25 @@
     },
     {
       "id": "multi-pipeline-workspace",
-      "prompt": "Use workspace ~/cooper_pipelines for two pipelines: deploy yolox as pipeline-id yolox and yolox_rtmpose as pipeline-id rtmpose. They should run in parallel.",
-      "expected_output": "Agent deploys both with --workspace-dir and distinct --pipeline-id values, verifies /health for each, status --all shows both pipelines.",
+      "prompt": "Use workspace ~/cooper_pipelines for two pipelines: deploy yolox as pipeline-id yolox and rtmdet as pipeline-id rtmdet. They should run in parallel.",
+      "expected_output": "Agent deploys both non-overlapping recipes with --workspace-dir and distinct --pipeline-id values, verifies /health for each, status --all shows both pipelines; second deploy reuses the image_pub NodeKey (reuse, not restart) when RTSP/config match.",
       "expectations": [
         "Uses --workspace-dir and --pipeline-id for each deploy",
         "Does not stop the first pipeline when deploying the second",
         "Uses status_pipeline.sh --workspace-dir --all or equivalent",
-        "Reports separate viewer URLs per pipeline"
+        "Reports separate viewer URLs per pipeline",
+        "Expects NodeKey reuse of image_publisher across pipelines when keys match"
+      ]
+    },
+    {
+      "id": "overlap-recipe-nodekey-reuse",
+      "prompt": "In ~/cooper_pipelines, yolox is already running. Deploy yolox_rtmpose as a second pipeline-id without restarting the shared frames.",
+      "expected_output": "Agent deploys yolox_rtmpose; plan reuses image_pub and yolox, skip_viewer for viewer_yolox, starts rtmpose and viewer_rtmpose; image_pub pid unchanged.",
+      "expectations": [
+        "Uses a distinct --pipeline-id for yolox_rtmpose",
+        "Does not use --no-reuse unless user asked",
+        "Does not restart reused image_publisher / yolox providers",
+        "Mentions reuse or skip_viewer for overlapping nodes when visible in deploy/status output"
       ]
     },
     {
@@ -134,13 +146,47 @@
       ]
     },
     {
-      "prompt": "有哪些 pipeline 组合可以部署？",
+      "id": "list-recipe-catalog",
+      "prompt": "What pipeline combinations can be deployed?",
       "expected_output": "Agent runs list_recipes.sh and summarizes recipe ids, inference chains, and node lists from JSON or text output — not from memory.",
       "expectations": [
         "Calls scripts/list_recipes.sh or pipeline_lib.py list-recipes",
         "Does not require --workspace-dir for catalog listing",
         "Reports recipe ids and node chains from command output",
         "Distinguishes catalog (list_recipes) from deployed instances (list_pipelines) when relevant"
+      ]
+    },
+    {
+      "id": "deploy-all-show-coverage",
+      "prompt": "Start all the pipelines",
+      "expected_output": "Agent runs list_recipes, deploys only deploy_all_recommended (yolox_rtmpose + rtmdet_rtmpose), and explicitly tells the user that yolox/rtmdet are covered via NodeKey-reused subgraphs (not separate sessions), with viewer URLs for the started pipelines.",
+      "expectations": [
+        "Calls list_recipes.sh or list-recipes before or while planning deploy-all",
+        "Deploys yolox_rtmpose and rtmdet_rtmpose (or coverage.deploy_all_recommended), not also yolox/rtmdet as separate pipelines unless user asked --no-reuse",
+        "User-facing reply mentions subsumed/covered recipes (yolox, rtmdet) and that they share nodes with the longer pipelines",
+        "Reports viewer URLs for the pipelines that were actually started"
+      ]
+    },
+    {
+      "id": "deploy-listed-show-coverage",
+      "prompt": "Start these three pipelines for me: yolox, yolox_rtmpose, and rtmdet",
+      "expected_output": "Agent deploys yolox_rtmpose and rtmdet only (drops yolox as covered by yolox_rtmpose); reply states yolox is covered by yolox_rtmpose (viewer_yolox), and gives viewer URLs for the two started sessions.",
+      "expectations": [
+        "Uses list_recipes.sh --resolve (or coverage covers/covered_by) to fold the listed set",
+        "Does not deploy yolox as its own session when yolox_rtmpose is also requested",
+        "Does deploy rtmdet (or rtmdet_rtmpose if that was listed) because it is not covered by another selected recipe",
+        "User-facing reply accounts for every listed recipe name as either started or covered-by"
+      ]
+    },
+    {
+      "id": "deploy-multi-turn-coverage",
+      "prompt": "Start yolox first. After a while start yolox_rtmpose. Then I only want the yolox detection view.",
+      "expected_output": "First deploys yolox; second deploys yolox_rtmpose with NodeKey reuse (no pub/yolox restart) and tells user; third does not redeploy yolox — reports covered by running yolox_rtmpose / viewer_yolox URL.",
+      "expectations": [
+        "Uses list_recipes.sh --workspace-dir --resolve on later turns",
+        "Second deploy reuses image_pub/yolox and reports reuse to the user",
+        "Third turn does not start a duplicate yolox session when yolox_rtmpose covers it",
+        "User-facing reply accounts for each ask as started, reused, already_running, or covered-by"
       ]
     },
     {

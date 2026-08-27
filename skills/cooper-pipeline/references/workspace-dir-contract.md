@@ -60,12 +60,15 @@ Both must match the `--workspace-dir` used (or implied) for the command.
 | Path | Purpose |
 |------|---------|
 | `pipelines.json` | Registry |
-| `{pipeline_id}/pipeline.state.json` | Recipe, RTSP, node paths |
-| `{pipeline_id}/deploy.env` | Allocated ports |
-| `{pipeline_id}/.session.json` | Running pids |
-| `{pipeline_id}/logs/{node_id}.log` | Node logs |
+| `node_index.json` | Provider NodeKeys, URLs, consumer pipeline ids (refcount) |
+| `{pipeline_id}/pipeline.state.json` | Recipe, RTSP, nodes (`deploy_action`, `reused_from`, `node_key`) |
+| `{pipeline_id}/deploy.env` | Ports for **start** nodes; URLs also for **reuse** |
+| `{pipeline_id}/.session.json` | Started pids plus reuse/skip_viewer rows (no pid) |
+| `{pipeline_id}/logs/{node_id}.log` | Node logs for locally started processes |
+| `{pipeline_id}/image_publisher_py/` | Owner-pipeline image publisher when action=start |
 
 Each deploy requires **`--pipeline-id`**; workspace is shared across parallel pipelines.
+NodeKey reuse may point `deploy.env` URLs at another pipeline's running provider.
 
 ## Prohibited (Agent)
 

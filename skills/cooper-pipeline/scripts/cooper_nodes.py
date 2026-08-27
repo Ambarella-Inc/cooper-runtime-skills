@@ -18,10 +18,18 @@ PORT_MIN = 9000
 PORT_MAX = 9999
 HEALTH_HOST = "127.0.0.1"
 HEALTH_TIMEOUT = 0.5
+_SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def pidfile_path(node_id: str) -> Path:
-    return PIDFILE_DIR / f"{PIDFILE_PREFIX}{node_id}.pid"
+    if not _SAFE_NODE_ID_RE.fullmatch(node_id):
+        raise ValueError(f"invalid node_id for pidfile: {node_id!r}")
+    path = (PIDFILE_DIR / f"{PIDFILE_PREFIX}{node_id}.pid").resolve()
+    try:
+        path.relative_to(PIDFILE_DIR.resolve())
+    except ValueError as exc:
+        raise ValueError(f"pidfile path escapes {PIDFILE_DIR}: {node_id!r}") from exc
+    return path
 
 
 def pid_alive(pid: int | None) -> bool:
@@ -36,8 +44,33 @@ def pid_alive(pid: int | None) -> bool:
         return True
 
 
+def pid_belongs_to_node(pid: int, node_id: str) -> bool:
+    """Refuse kill when pidfile PID is not a cooper-pipeline node with this id."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\0") if p]
+        text = " ".join(parts)
+        if f"{PROC_TITLE_PREFIX}{node_id}" in text:
+            return True
+        for i, part in enumerate(parts):
+            if part in ("--node-id",) and i + 1 < len(parts) and parts[i + 1] == node_id:
+                return True
+            if part.startswith("--node-id=") and part.split("=", 1)[1] == node_id:
+                return True
+    except OSError:
+        pass
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return comm == f"{COMM_PREFIX}{node_id}"[:15]
+
+
 def read_pidfile(node_id: str) -> int | None:
-    path = pidfile_path(node_id)
+    try:
+        path = pidfile_path(node_id)
+    except ValueError:
+        return None
     if not path.is_file():
         return None
     try:
@@ -57,6 +90,8 @@ def discover_pidfile_nodes() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for path in sorted(PIDFILE_DIR.glob(f"{PIDFILE_PREFIX}*.pid")):
         node_id = path.name[len(PIDFILE_PREFIX) : -len(".pid")]
+        if not _SAFE_NODE_ID_RE.fullmatch(node_id):
+            continue
         try:
             pid = int(path.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
@@ -163,13 +198,22 @@ def stop_pid(node_id: str, pid: int | None) -> None:
 def remove_pidfile(node_id: str) -> None:
     try:
         pidfile_path(node_id).unlink(missing_ok=True)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
 def stop_by_node_id(node_id: str) -> bool:
+    if not _SAFE_NODE_ID_RE.fullmatch(node_id):
+        print(f"invalid node_id: {node_id!r}")
+        return False
     pid = read_pidfile(node_id)
     if pid is None:
+        return False
+    if not pid_belongs_to_node(pid, node_id):
+        print(
+            f"Refusing stop {node_id}: pid {pid} does not match cooper-pipeline identity"
+        )
+        remove_pidfile(node_id)
         return False
     stop_pid(node_id, pid)
     remove_pidfile(node_id)
@@ -385,6 +429,13 @@ def stop_orphan_nodes(
         seen_pids.add(pid)
         if dry_run:
             stopped.append(row)
+            continue
+        if not pid_belongs_to_node(pid, node_id):
+            print(
+                f"Refusing stop {node_id}: pid {pid} does not match cooper-pipeline identity"
+            )
+            remove_pidfile(node_id)
+            skipped.append(row)
             continue
         stop_pid(node_id, pid)
         remove_pidfile(node_id)

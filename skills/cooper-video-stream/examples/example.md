@@ -2,7 +2,7 @@
 
 Concrete usage examples for cooper-video-stream.
 
-**Agent rule:** invoke only `scripts/start_video_stream.py` (see [SKILL.md](../SKILL.md)); never substitute custom shell/Python for start, stop, or query.
+**Agent rule:** invoke only `scripts/start_video_stream.py` (see [SKILL.md](../SKILL.md)); never substitute custom shell/Python for start, stop, or query. **Do not** infer live stream state from historical `/tmp/cooper-video-stream-*.json` or a cached `Wrote` path — run the script again and read **that run's** JSON.
 
 ## Start stream
 
@@ -11,15 +11,20 @@ python3 scripts/start_video_stream.py
 python3 scripts/start_video_stream.py --sensor imx678_mipi
 ```
 
-The script pre-checks internally, then runs `scripts/start_stream.sh` only when not already streaming. Pass `--sensor <name>` when the user named a non-default sensor (name only, e.g. `imx678_mipi`). Omit `--sensor` or pass `--sensor os08a10_mipi_brg` for the default bring-up.
-
-Expected stdout: `Wrote /tmp/cooper-video-stream-<timestamp>.json`
+The script pre-checks internally, then runs **`load_sensor.sh`** then **`start_encode.sh`** when not already streaming.
 
 → Read `initialization.readiness`, `command`, and `initialization.summary`:
-- **`streaming`** + **`command` set** — start succeeded; cite Display/Inference and RTSP URLs.
-- **`streaming`** + **`command` null** — already active; summary says start was skipped. Tell the user; include RTSP URLs; ask before stop-then-restart.
+- **`streaming`** + **`command` set** — start succeeded; cite Display/Inference and localhost RTSP URLs.
+- **`streaming`** + **`command` null** — already active; ask before stop-then-restart.
+- **`needs_manual_modprobe`** — show `manual_commands`; tell user not to send the password; wait for confirmation; re-run the same start command.
 
-Do not suggest stop/`--stop` unless the user asks how to stop.
+## Manual sensor load (permission)
+
+```bash
+python3 scripts/start_video_stream.py
+```
+
+→ JSON includes `manual_commands` such as `sudo modprobe …`. User runs them locally, replies “done”, agent starts again.
 
 ## Stop stream
 
@@ -51,13 +56,21 @@ python3 scripts/start_video_stream.py
 
 → `streaming` + `command` null + summary mentions "already active" → tell user stream is already active.
 
+## Start when encode active but RTSP down
+
+```bash
+python3 scripts/start_video_stream.py
+```
+
+→ Pre-check sees encoding but `rtsp_server` not running → runs `stop_stream.sh` then `start_stream.sh` (`rtsp_reconciled`: true, `command` set). Summary mentions restart after RTSP reconcile.
+
 ## Stop while streaming
 
 ```bash
 python3 scripts/start_video_stream.py --stop
 ```
 
-→ Pre-check sees `stream_active: true` → runs `stop_stream.sh` normally (`command` set, `readiness`: `stopped`).
+→ Pre-check sees `encoding_active: true` → runs `stop_stream.sh` normally (`command` set, `readiness`: `stopped`).
 
 ## Stop when already idle
 
@@ -84,10 +97,12 @@ python3 scripts/start_video_stream.py --stop
 python3 scripts/start_video_stream.py --show-video-info
 ```
 
-→ Return JSON path from `Wrote <path>`. Read `command`, `initialization`, and `video_info` — no user-facing prose.
+→ Return JSON path from **`Wrote <path>` of this invocation**. Read `command`, `initialization`, and `video_info` — no user-facing prose. Parent skills must not cache that path across sessions to skip a fresh start/query when live state is needed.
 
 ## Status-only query
 
 ```bash
 python3 scripts/start_video_stream.py --show-video-info
 ```
+
+→ Read `video_info.stream_active` (usable push stream), `encoding_active`, and `rtsp_running`. Query never stops encode. If `encoding_active` and not `rtsp_running`, `stream_active` is false — run **start** to reconcile.

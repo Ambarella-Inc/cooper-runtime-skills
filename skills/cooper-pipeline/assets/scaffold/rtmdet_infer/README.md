@@ -18,7 +18,7 @@ cmake .. -DCMAKE_INSTALL_PREFIX=../install
 make -j"$(nproc)" && make install
 ```
 
-Or from a deploy workspace via [cooper-pipeline](../../cooper-pipeline/SKILL.md):
+Or from a deploy workspace via cooper-pipeline:
 
 ```bash
 COOPER_PIPELINE=/path/to/cooper-pipeline

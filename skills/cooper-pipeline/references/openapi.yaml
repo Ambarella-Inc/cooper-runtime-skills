@@ -1,0 +1,259 @@
+openapi: 3.0.3
+info:
+  title: Cooper Distributed Pipeline REST API
+  version: 1.0.0
+  description: >-
+    Inter-node REST contract for image publisher, inference, and display nodes.
+    Image publisher is Python (Bottle + OpenCV; scaffold image_publisher_py).
+    Each server node binds a listen port (9000-9999 at deploy time).
+    Inference nodes keep only the latest InferenceResult in memory (no history buffer).
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Node is ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /stats:
+    get:
+      summary: Live node metrics (all node types)
+      description: >-
+        JSON shape depends on node type: image publisher (PublisherStats),
+        inference (InferNodeStats), display (DisplayStats).
+      responses:
+        "200":
+          description: Rolling FPS and node-specific fields
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/PublisherStats"
+                  - $ref: "#/components/schemas/InferNodeStats"
+                  - $ref: "#/components/schemas/DisplayStats"
+
+  /frame/status:
+    get:
+      summary: Latest rendered frame freshness (display node only)
+      tags: [Display]
+      description: >-
+        Used by the display viewer page to detect MJPEG stall without relying on
+        img load events (multipart streams may not fire load reliably).
+      responses:
+        "200":
+          description: Whether a frame is available and how old it is
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FrameStatus"
+
+  /images/latest:
+    get:
+      summary: Latest JPEG frame, or long-poll when since_seq is provided
+      tags: [ImagePublisher]
+      parameters:
+        - name: since_seq
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+          description: >-
+            When omitted, return the current latest frame immediately (503 if none yet).
+            When set, long-poll up to 10s until publish_seq > since_seq (204 on timeout).
+      responses:
+        "200":
+          description: >-
+            JPEG binary body. X-Timestamp-Ms and X-Publish-Seq are set immediately before
+            the body is sent — after any long-poll wait — and MUST match the returned frame
+            snapshot (same publish_seq as the JPEG bytes).
+          headers:
+            X-Timestamp-Ms:
+              schema: { type: integer, format: int64 }
+            X-Publish-Seq:
+              schema: { type: integer, format: int64 }
+              description: Monotonic sequence for this frame; equals the snapshot returned in the body.
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "204":
+          description: No newer frame within long-poll timeout; empty body, no required headers.
+        "503":
+          description: No frame available yet
+
+  /images/by_timestamp:
+    get:
+      summary: JPEG frame closest to requested timestamp
+      tags: [ImagePublisher]
+      parameters:
+        - name: ts_ms
+          in: query
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: Closest JPEG; X-Timestamp-Ms header is actual frame time
+          headers:
+            X-Timestamp-Ms:
+              schema: { type: integer, format: int64 }
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "404":
+          description: No frame in buffer
+
+  /inference/latest:
+    get:
+      summary: Latest inference JSON, or long-poll when since_seq is provided
+      tags: [Inference]
+      parameters:
+        - name: since_seq
+          in: query
+          required: false
+          schema: { type: integer, format: int64 }
+          description: >-
+            When omitted, return the current latest result immediately (503 if none yet).
+            When set, long-poll up to 10s until publish_seq > since_seq (204 on timeout).
+      responses:
+        "200":
+          description: >-
+            Detection JSON aligned to image publisher timestamp_ms. X-Publish-Seq is set
+            immediately before the body — after any long-poll wait — and MUST equal the
+            publish_seq field in the returned JSON snapshot.
+          headers:
+            X-Publish-Seq:
+              schema: { type: integer, format: int64 }
+              description: Monotonic sequence for this result; equals publish_seq in the JSON body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InferenceResult"
+        "204":
+          description: No newer result within long-poll timeout; empty body, no required headers.
+        "503":
+          description: No result yet
+
+  /mjpeg:
+    get:
+      summary: MJPEG stream for browser preview (Python display node)
+      tags: [Display]
+      responses:
+        "200":
+          description: multipart/x-mixed-replace MJPEG
+          content:
+            multipart/x-mixed-replace:
+              schema: { type: string, format: binary }
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, node_id]
+      properties:
+        status: { type: string, enum: [ok] }
+        node_id: { type: string }
+
+    PublisherStats:
+      type: object
+      properties:
+        rtsp_url: { type: string }
+        width: { type: integer }
+        height: { type: integer }
+        stream_fps: { type: number, description: Nominal RTSP stream FPS when known }
+        read_fps: { type: number, description: Rolling RTSP read FPS (5s window) }
+        publish_fps: { type: number, description: Rolling REST publish FPS (5s window) }
+        publish_seq: { type: integer, format: int64 }
+        has_frame: { type: boolean }
+
+    InferNodeStats:
+      type: object
+      properties:
+        infer_fps: { type: number, description: Rolling inference output FPS (5s window) }
+        jpeg_to_tensor_us:
+          type: number
+          description: Last JPEG decode + CPU tensor upload time in microseconds
+        vp_time_us:
+          type: number
+          description: Last Vector Processor preprocess + forward time in microseconds
+        publish_seq: { type: integer, format: int64 }
+        ready: { type: boolean, description: Whether at least one inference result exists }
+
+    DisplayStats:
+      type: object
+      properties:
+        render_fps: { type: number, description: Rolling MJPEG render FPS (5s window) }
+        infer_fps: { type: number, description: Rolling upstream inference seq FPS (5s window) }
+        render_max_fps: { type: number, description: Configured render loop cap (default 10) }
+
+    FrameStatus:
+      type: object
+      required: [has_frame]
+      properties:
+        has_frame: { type: boolean }
+        age_ms:
+          type: integer
+          nullable: true
+          description: Milliseconds since last rendered overlay frame was stored
+        timestamp_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: Upstream image publisher timestamp of the rendered frame
+
+    Point2D:
+      type: object
+      required: [x, y]
+      properties:
+        x: { type: number }
+        y: { type: number }
+
+    Line2D:
+      type: object
+      required: [p1, p2]
+      properties:
+        p1: { $ref: "#/components/schemas/Point2D" }
+        p2: { $ref: "#/components/schemas/Point2D" }
+
+    Box2D:
+      type: object
+      required: [x1, y1, x2, y2]
+      properties:
+        x1: { type: number }
+        y1: { type: number }
+        x2: { type: number }
+        y2: { type: number }
+
+    Detection:
+      type: object
+      required: [class_id, label, score, bounding_box_2d]
+      properties:
+        class_id: { type: integer, description: Numeric class index from model output }
+        label: { type: string, description: Human-readable class name (e.g. from label file) }
+        score: { type: number }
+        bounding_box_2d: { $ref: "#/components/schemas/Box2D" }
+        point_2d_array:
+          type: array
+          items: { $ref: "#/components/schemas/Point2D" }
+        line_2d_array:
+          type: array
+          items: { $ref: "#/components/schemas/Line2D" }
+
+    InferenceResult:
+      type: object
+      required: [timestamp_ms, detections]
+      properties:
+        timestamp_ms: { type: integer, format: int64 }
+        frame_width: { type: integer }
+        frame_height: { type: integer }
+        vp_time_us:
+          type: number
+          description: >-
+            CVflow Vector Processor inference time in microseconds for this
+            result. Summed across multiple network forwards per frame on
+            inference_next nodes.
+        detections:
+          type: array
+          items: { $ref: "#/components/schemas/Detection" }

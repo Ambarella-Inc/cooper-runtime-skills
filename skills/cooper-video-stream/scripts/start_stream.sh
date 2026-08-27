@@ -1,78 +1,50 @@
 #!/bin/bash
+# Compatibility wrapper: Phase A (load_sensor) then Phase B (start_encode).
+# Prefer scripts/start_video_stream.py — it handles needs_manual_modprobe.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LUA_CFG="${SCRIPT_DIR}/start_stream_A_1080p_stream_B_720p.lua"
-SENSOR_NAME="${1:-}"
-DEFAULT_MODPROBE='echo "ambarella" | sudo -S modprobe max96712 id=0x01 dts_addr=1 use_max20087=0 && echo "ambarella" | sudo -S modprobe os08a10_mipi_brg brg_id=0x1'
-USE_DEFAULT_MODPROBE=0
-if [ -z "${SENSOR_NAME}" ] || [ "${SENSOR_NAME}" = "os08a10_mipi_brg" ]; then
-    USE_DEFAULT_MODPROBE=1
-fi
 
-##############################################################################################################
-### These functions are saved so that the generated script can run independently
-
-# Must closely follow CMD
-check_fg_proc_rval()
-{
-    if [ "$?" != "0" ]; then
-        echo -e "\n\033[31m ERROR: **** FrontGround Process: [$1] return error ! **** \033[0m"
-        echo -e "\033[31m ==================================================================== \033[0m"
-        exit 1
-    fi
+resolve_encode_codec_flag() {
+    case "${1,,}" in
+        mjpeg|mjpg|m) echo "m" ;;
+        h264|h.264|h) echo "h" ;;
+        *)
+            echo "ERROR: unknown encode codec '${1}' (use mjpeg or h264)" >&2
+            exit 1
+            ;;
+    esac
 }
 
-# Check after sleep
-check_bg_proc_rval()
-{
-    if [ "$(ps | grep "$!" | grep -v grep)" = "" ]; then
-        echo -e "\n\033[31m ERROR: **** BackGround Process: [$1] return error ! **** \033[0m"
-        echo -e "\033[31m ==================================================================== \033[0m"
-        exit 1
-    fi
-}
+ENCODE_CODEC="${COOPER_ENCODE_CODEC:-mjpeg}"
+SENSOR_NAME=""
 
-##############################################################################################################
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --encode-codec)
+            [ -n "${2:-}" ] || { echo "ERROR: --encode-codec requires a value (mjpeg or h264)" >&2; exit 1; }
+            ENCODE_CODEC="$(resolve_encode_codec_flag "$2")"
+            shift 2
+            ;;
+        --encode-codec=*)
+            ENCODE_CODEC="$(resolve_encode_codec_flag "${1#*=}")"
+            shift
+            ;;
+        *)
+            SENSOR_NAME="$1"
+            shift
+            ;;
+    esac
+done
 
-UNAME_OUT="$(uname -a)"
-echo -e "\n### uname -a \n"
-echo "${UNAME_OUT}"
-
-if echo "${UNAME_OUT}" | grep -qE "Lychee|Systech"; then
-    if [ "${USE_DEFAULT_MODPROBE}" -eq 1 ]; then
-        MODPROBE_CMD="${DEFAULT_MODPROBE}"
-    else
-        MODPROBE_CMD="echo \"ambarella\" | sudo -S modprobe ${SENSOR_NAME} vinc_id=0"
-    fi
-
-    echo -e "\n### ${MODPROBE_CMD} \n"
-    if [ "${USE_DEFAULT_MODPROBE}" -eq 1 ]; then
-        echo "ambarella" | sudo -S modprobe max96712 id=0x01 dts_addr=1 use_max20087=0 && echo "ambarella" | sudo -S modprobe os08a10_mipi_brg brg_id=0x1
-        check_fg_proc_rval "${MODPROBE_CMD}" && sleep 1
-    else
-        echo "ambarella" | sudo -S modprobe ${SENSOR_NAME} vinc_id=0
-        check_fg_proc_rval "${MODPROBE_CMD}" && sleep 1
-    fi
+if [ -n "${SENSOR_NAME}" ]; then
+    bash "${SCRIPT_DIR}/load_sensor.sh" "${SENSOR_NAME}"
 else
-    echo -e "\n### init.sh --na \n"
-    init.sh --na
-    check_fg_proc_rval "init.sh --na" && sleep 1
+    bash "${SCRIPT_DIR}/load_sensor.sh"
+fi
+load_rc=$?
+if [ "${load_rc}" -ne 0 ]; then
+    exit "${load_rc}"
 fi
 
-echo -e "\n### test_aaa_service -a > /dev/null & \n"
-test_aaa_service -a > /dev/null &
-sleep 1 && check_bg_proc_rval "test_aaa_service -a > /dev/null &"
-
-echo -e "\n### test_encode --resource-cfg ${LUA_CFG}  -A -b 0 -h 1920x1080 -e -B -b 2 -h 720x480 -e --enc-mode 0   --app-img-profile 10 --no-vout-reset \n"
-test_encode --resource-cfg "${LUA_CFG}" -A -b 0 -h 1920x1080 -e -B -b 2 -h 720x480 -e --enc-mode 0 --app-img-profile 10 --no-vout-reset
-check_fg_proc_rval "test_encode --resource-cfg ${LUA_CFG} -A -b 0 -h 1920x1080 -e -B -b 2 -h 720x480 -e --enc-mode 0 --app-img-profile 10 --no-vout-reset" && sleep 1
-
-echo -e "\n### rtsp_server & \n"
-rtsp_server &
-sleep 1 && check_bg_proc_rval "rtsp_server &"
-
-
-
-
-#end
-
+bash "${SCRIPT_DIR}/start_encode.sh" --encode-codec "${ENCODE_CODEC}"
+exit $?

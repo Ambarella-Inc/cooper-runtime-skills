@@ -13,6 +13,7 @@ pkg_search_module(EAZYAI REQUIRED libamba-eazyai-$ENV{AMBARELLA_ARCH})
 pkg_search_module(EAZYAI_UTILS REQUIRED libamba-eazyai-utils-$ENV{AMBARELLA_ARCH})
 pkg_search_module(EAZYAI_POST REQUIRED libamba-eazyai-postprocess-$ENV{AMBARELLA_ARCH})
 pkg_check_modules(LUA REQUIRED lua)
+pkg_check_modules(OpenCV REQUIRED opencv4)
 
 include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -21,11 +22,13 @@ include_directories(
   ${EAZYAI_UTILS_INCLUDE_DIRS}
   ${EAZYAI_POST_INCLUDE_DIRS}
   ${LUA_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
 )
 
 add_executable(rtmdet_infer
   src/main.cpp
   src/rtmdet_stage.c
+  src/jpeg_to_tensor.cpp
 )
 
 target_link_libraries(rtmdet_infer
@@ -33,6 +36,7 @@ target_link_libraries(rtmdet_infer
   ${EAZYAI_UTILS_LIBRARIES}
   ${EAZYAI_POST_LIBRARIES}
   ${LUA_LIBRARIES}
+  ${OpenCV_LIBRARIES}
   Threads::Threads
 )
 
